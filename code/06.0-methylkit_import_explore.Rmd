@@ -2,6 +2,20 @@
 title: "06.0- methylKit - Data Prep, QC, and PCA"
 ---
 
+# Loading methylKit
+```{r}
+
+#install.packages("devtools")
+library(devtools)
+
+install_github("al2na/methylKit", build_vignettes=FALSE, 
+  repos=BiocManager::repositories(),
+  dependencies=TRUE)
+
+```
+
+
+
 # Load libraries
 ```{r}
 library(dplyr)
