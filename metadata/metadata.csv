@@ -1,0 +1,25 @@
+sample_id,sample_number,site_name,replicate_within_site,sample_code,pah_group,pah_rank,treatment,sum_16_pah,context,assembly,tissue,log10_sum_16_pah,mapping_efficiency_pct,alignment_cpg_methylation_pct,alignment_chg_methylation_pct,alignment_chh_methylation_pct,coverage_file_cov5,coverage_file_cov10,assembly_accession,pah16_units,sequencing_batch,deduplication_rate_pct,mean_cpg_coverage,cpg_methylation_pct,p450,sod,shell,condition_index
+69M_R1,69,"Elliot Bay, Myrtle Edwards",1,EB60,High,6,1,12078.42,CpG,Mytilus_trossulus,mantle,4.082010127,46.3,11.8,0.7,0.9,,,,,,,,,1975307,39.1592,0.89,0.033
+70M_R1,70,"Elliot Bay, Myrtle Edwards",2,EB61,High,6,1,12078.42,CpG,Mytilus_trossulus,mantle,4.082010127,46.3,11.9,0.7,0.9,,,,,,,,,2362670,41.4485,0.74,0.035
+71M_R1,71,"Elliot Bay, Myrtle Edwards",3,EB62,High,6,1,12078.42,CpG,Mytilus_trossulus,mantle,4.082010127,46.6,11,0.7,0.9,,,,,,,,,3125326,28.0871,0.615,0.034
+72M_R1,72,"Elliot Bay, Myrtle Edwards",4,EB63,High,6,1,12078.42,CpG,Mytilus_trossulus,mantle,4.082010127,46.8,10.9,0.7,0.8,,,,,,,,,2002597,20.437,0.935,0.037
+78M_R1,78,"Seattle Aquarium, Pier 59",1,SA40,High,4,1,3304.96,CpG,Mytilus_trossulus,mantle,3.519166208,46.8,10.9,0.7,0.8,,,,,,,,,2711200,84.4189,0.755,0.035
+79M_R1,79,"Seattle Aquarium, Pier 59",2,SA41,High,4,1,3304.96,CpG,Mytilus_trossulus,mantle,3.519166208,47.9,11.3,0.7,0.9,,,,,,,,,2381238,9.3933,0.905,0.036
+80M_R1,80,"Seattle Aquarium, Pier 59",3,SA42,High,4,1,3304.96,CpG,Mytilus_trossulus,mantle,3.519166208,47.4,11.6,0.7,0.9,,,,,,,,,4956424,1.7363,0.905,0.037
+81M_R1,81,"Seattle Aquarium, Pier 59",4,SA43,High,4,1,3304.96,CpG,Mytilus_trossulus,mantle,3.519166208,47.1,10.4,0.7,0.8,,,,,,,,,2492074,0.025,0.805,0.038
+92M_R1,92,"Smith Cove, Terminal 91",1,SC50,High,5,1,7153.28,CpG,Mytilus_trossulus,mantle,3.854505225,48,10.4,0.7,0.8,,,,,,,,,2166819,15.2124,0.81,0.041
+93M_R1,93,"Smith Cove, Terminal 91",2,SC51,High,5,1,7153.28,CpG,Mytilus_trossulus,mantle,3.854505225,47.4,11,0.7,0.8,,,,,,,,,7732418,17.1481,0.845,0.034
+94M_R1,94,"Smith Cove, Terminal 91",3,SC52,High,5,1,7153.28,CpG,Mytilus_trossulus,mantle,3.854505225,46.6,11.2,0.7,0.9,,,,,,,,,1617973,10.0018,0.605,0.035
+95M_R1,95,"Smith Cove, Terminal 91",4,SC53,High,5,1,7153.28,CpG,Mytilus_trossulus,mantle,3.854505225,47.3,11.7,0.8,0.9,,,,,,,,,4318486,36.2834,0.7,0.033
+105M_R1,105,Hood Canal Holly,1,HC20,Low,2,0,116.1,CpG,Mytilus_trossulus,mantle,2.06483222,47.1,10.3,0.7,0.9,,,,,,,,,8570072,9.8302,0.69,0.034
+106M_R1,106,Hood Canal Holly,2,HC21,Low,2,0,116.1,CpG,Mytilus_trossulus,mantle,2.06483222,47.5,11.7,0.7,0.8,,,,,,,,,291625,0.025,0.755,0.035
+107M_R1,107,Hood Canal Holly,3,HC22,Low,2,0,116.1,CpG,Mytilus_trossulus,mantle,2.06483222,47.5,11.9,0.8,0.9,,,,,,,,,1692340,0.025,0.575,0.034
+109M_R1,109,Hood Canal Holly,4,HC23,Low,2,0,116.1,CpG,Mytilus_trossulus,mantle,2.06483222,47.6,11.5,0.7,0.9,,,,,,,,,380080,0.025,0.685,0.036
+239M_R1,239,Aiston Preserve,1,AP10,Low,1,0,97.4,CpG,Mytilus_trossulus,mantle,1.988558957,47.5,11.9,0.8,0.9,,,,,,,,,5965780,0.025,0.7,0.037
+240M_R1,240,Aiston Preserve,2,AP11,Low,1,0,97.4,CpG,Mytilus_trossulus,mantle,1.988558957,46.5,12.4,0.8,0.9,,,,,,,,,1508156,4.8768,0.79,0.031
+241M_R1,241,Aiston Preserve,3,AP12,Low,1,0,97.4,CpG,Mytilus_trossulus,mantle,1.988558957,47.5,10.8,0.7,0.9,,,,,,,,,4674882,8.8713,0.825,0.033
+242M_R1,242,Aiston Preserve,4,AP13,Low,1,0,97.4,CpG,Mytilus_trossulus,mantle,1.988558957,45.7,11.9,0.8,1,,,,,,,,,2861653,0.0101,0.93,0.031
+269M_R1,269,"Broad Spit, Fisherman's Point",1,BS30,Low,3,0,127.26,CpG,Mytilus_trossulus,mantle,2.104691919,47.7,10.9,0.7,0.8,,,,,,,,,1266317,0.8965,0.645,0.032
+270M_R1,270,"Broad Spit, Fisherman's Point",2,BS31,Low,3,0,127.26,CpG,Mytilus_trossulus,mantle,2.104691919,46.9,10.5,0.7,0.9,,,,,,,,,1780096,10.8747,0.56,0.033
+271M_R1,271,"Broad Spit, Fisherman's Point",3,BS32,Low,3,0,127.26,CpG,Mytilus_trossulus,mantle,2.104691919,47.5,11.3,0.7,0.8,,,,,,,,,4813963,7.4158,0.79,0.038
+272M_R1,272,"Broad Spit, Fisherman's Point",4,BS33,Low,3,0,127.26,CpG,Mytilus_trossulus,mantle,2.104691919,47.3,11.3,0.7,0.9,,,,,,,,,1386547,9.277,0.66,0.034

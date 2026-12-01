@@ -1,0 +1,51 @@
+---
+title: "metadata_prep"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+# install if needed
+#if (!require("BiocManager", quietly = TRUE)) {
+#  install.packages("BiocManager")
+#}
+#BiocManager::install("methylKit")
+library(methylKit)
+
+
+analysis_dir <- "/Volumes/LabData/methylkit_reanalysis"
+
+metadata <- read_csv(
+  file.path(
+    analysis_dir,
+    "00_metadata",
+    "meta2.csv"
+  ),
+  show_col_types = FALSE
+)
+
+# Inspect metadata
+glimpse(metadata)
+
+# Confirm site assignments
+metadata %>%
+  count(site_code, site_name, pah_group, treatment)
+
+# Confirm analytical identifiers
+metadata %>%
+  select(sample_id, analysis_id, site_code, treatment)
+
+# Validate experimental design
+stopifnot(
+  nrow(metadata) == 24,
+  n_distinct(metadata$sample_id) == 24,
+  n_distinct(metadata$analysis_id) == 24,
+  n_distinct(metadata$site_code) == 6,
+  !anyNA(metadata$treatment),
+  all(table(metadata$site_code) == 4),
+  all(table(metadata$treatment) == 12)
+)
+
+```
+
+
