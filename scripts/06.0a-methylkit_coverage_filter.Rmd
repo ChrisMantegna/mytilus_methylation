@@ -181,6 +181,4 @@ for (nm in names(plots)) ggsave(file.path(figures_dir, paste0(nm, ".png")), plot
 writeLines(capture.output(sessionInfo()), file.path(logs_dir, "coverage_qc_session.txt"))
 ```
 
-## 10. Decision checkpoint
 
-Review sample retention, coverage tails, and methylation shifts before filtering. The baseline is 5x; 10x is a sensitivity branch. Neither upper filtering nor normalization is applied here. Counts across samples are not counts of shared genomic positions. Preserve the raw databases and existing prefiltered files. In the next document, create the selected filtered databases and assess shared-locus representation before differential testing.

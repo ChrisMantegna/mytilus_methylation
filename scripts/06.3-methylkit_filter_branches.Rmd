@@ -49,15 +49,54 @@ methyl_raw <- readRDS(raw_file)
 # Validate
 
 ```{r validate}
+
 check_raw <- function(x) {
-  stopifnot(inherits(x,"methylRawListDB"), length(x)==24L,
-    identical(as.character(unlist(getSampleID(x))),as.character(metadata$sample_code)),
-    identical(as.integer(getTreatment(x)),as.integer(metadata$treatment)))
-  paths <- unlist(lapply(x,getDBPath),use.names=FALSE)
-  stopifnot(all(file.exists(paths)),all(file.exists(paste0(paths,".tbi")) | file.exists(paste0(paths,".csi"))))
+
+  message("1. Checking object class...")
+  stopifnot(inherits(x, "methylRawListDB"))
+
+  message("2. Checking sample count...")
+  stopifnot(length(x) == 24L)
+
+  message("3. Checking sample identifiers...")
+  stopifnot(
+    identical(
+      as.character(unlist(getSampleID(x))),
+      as.character(metadata$sample_code)
+    )
+  )
+
+  message("4. Checking treatment assignments...")
+  stopifnot(
+    identical(
+      as.integer(getTreatment(x)),
+      as.integer(metadata$treatment)
+    )
+  )
+
+  message("5. Retrieving database paths...")
+  paths <- unlist(getDBPath(x), use.names = FALSE)
+
+  stopifnot(length(paths) == 24L)
+
+  message("6. Checking database files...")
+  stopifnot(all(file.exists(paths)))
+
+  message("7. Checking database indexes...")
+  stopifnot(
+    all(
+      file.exists(paste0(paths, ".tbi")) |
+      file.exists(paste0(paths, ".csi"))
+    )
+  )
+
+  message("8. Validation complete!")
+
   invisible(paths)
 }
+
 check_raw(methyl_raw)
+
 ```
 
 # Parameters
