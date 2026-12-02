@@ -1,0 +1,106 @@
+---
+title: "06.0b — Compare verified coverage branches"
+output: html_document
+---
+
+## 1. Directory assignments
+
+```{r directories}
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+  parent <- dirname(project_dir)
+  if (identical(parent, project_dir)) stop("Project root not found")
+  project_dir <- parent
+}
+metadata_dir <- file.path(project_dir, "00_metadata")
+qc_dir <- file.path(project_dir, "03_quality_control")
+tables_dir <- file.path(project_dir, "10_tables", "coverage_qc", "verified_v2")
+figures_dir <- file.path(project_dir, "09_figures", "coverage_qc", "verified_v2")
+logs_dir <- file.path(project_dir, "logs")
+for (d in c(tables_dir, figures_dir, logs_dir)) dir.create(d, recursive=TRUE, showWarnings=FALSE)
+external_drive <- "/Volumes/LabData"
+stopifnot(dir.exists(external_drive))
+external_work_dir <- file.path(external_drive, "mytilus_methylation_analysis")
+raw_file <- file.path(external_work_dir, "02_methylkit_objects", "raw_cov1", "methyl_raw_cov1.rds")
+filtered_root <- file.path(external_work_dir, "04_filtered_data_verified")
+```
+
+## 2. Packages
+
+```{r packages}
+library(methylKit)
+library(data.table)
+library(Rsamtools)
+library(ggplot2)
+```
+
+## 3. Data loading
+
+```{r data}
+metadata <- read.csv(file.path(metadata_dir, "metadata_analysis.csv"), stringsAsFactors=FALSE)
+stopifnot(nrow(metadata)==24L, !anyNA(metadata$sample_code), !anyDuplicated(metadata$sample_code),
+          !anyNA(metadata$site_name), !anyNA(metadata$treatment), all(metadata$treatment %in% 0:1),
+          all(metadata$pah_group %in% c("High", "Low")),
+          all(metadata$treatment == ifelse(metadata$pah_group=="High", 1L, 0L)),
+          length(unique(metadata$site_name))==6L, all(table(metadata$site_name)==4L),
+          all(table(metadata$treatment)==12L))
+stopifnot(all(tapply(metadata$treatment, metadata$site_name, function(x) length(unique(x)))==1L))
+h <- fread(file.path(qc_dir,"coverage_depth_frequencies.csv"))
+stopifnot(setequal(h$sample_code,metadata$sample_code), !anyDuplicated(h[,.(sample_code,depth)]), all(is.finite(h$depth)), all(h$depth>=1 & h$depth==floor(h$depth)), all(is.finite(h$n)), all(h$n>0 & h$n==floor(h$n)))
+source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
+```
+
+## 4. Parameters and checkpoint validation
+
+```{r validate}
+policy <- "no_upper_cap"
+thresholds <- c(3L,5L,10L)
+manifest <- fread(file.path(tables_dir,paste0("filtered_manifest_",policy,".csv")))
+stopifnot(nrow(manifest)==72L,!anyDuplicated(manifest$database_path))
+united_files <- setNames(file.path(filtered_root,paste0("cov",thresholds),policy,"united_screen","methyl_united_screen.rds"),thresholds)
+paths <- character(); results <- lapply(thresholds,function(k) {
+  p <- united_files[as.character(k)]; uc <- readRDS(p)
+  fc <- readRDS(unique(manifest[minimum_coverage==k,object_file]))
+  fp <- check_raw(fc$object,file.path(filtered_root,paste0("cov",k),policy,"filtered"))
+  path <- inside(getDBPath(uc$object),dirname(p)); check_index(path)
+  stopifnot(uc$minimum_coverage==k,uc$policy==policy,identical(fingerprint(path),uc$fingerprint),identical(fingerprint(fp),fc$fingerprint),identical(uc$input_fingerprint,fc$fingerprint))
+  paths <<- c(paths,path)
+  a <- readRDS(file.path(tables_dir,paste0("audit_cov",k,"_",policy,".rds")))
+  stopifnot(identical(a$united_checkpoint,p),identical(a$fingerprint,uc$fingerprint)); a$result
+})
+stopifnot(!anyDuplicated(paths))
+combine <- function(nm) rbindlist(lapply(results,`[[`,nm))
+rule_summary <- combine("rules"); site_summary <- combine("site"); group_summary <- combine("group")
+site_number <- combine("sites"); sample_summary <- combine("sample"); pair_summary <- combine("pair")
+check <- rule_summary[order(minimum_coverage),.(nested_counts=all(diff(eligible_positions)<=0),all_equal=uniqueN(eligible_positions)==1L),by=.(min_per_group,min_per_site)]
+stopifnot(all(check$nested_counts),!all(check$all_equal))
+stopifnot(all(sample_summary[order(minimum_coverage),.(ok=all(diff(positions)<=0)),by=sample_code]$ok))
+print(check)
+```
+
+## 8. Export and visualization
+
+```{r outputs}
+out <- list(shared_position_rules=rule_summary,site_representation=site_summary,
+  exposure_representation=group_summary,sites_present=site_number,sample_representation=sample_summary,
+  pairwise_shared_positions=pair_summary,nesting_check=check)
+for(nm in names(out)) fwrite(out[[nm]],file.path(tables_dir,paste0(nm,"_",policy,".csv")))
+fwrite(data.table(minimum_coverage=thresholds,object_file=unname(united_files),database_path=paths),file.path(tables_dir,paste0("united_screen_manifest_",policy,".csv")))
+p1 <- ggplot(rule_summary,aes(factor(min_per_group),factor(min_per_site),fill=log10(eligible_positions+1))) +
+  geom_tile() + facet_wrap(~minimum_coverage) + scale_fill_viridis_c() + theme_bw() +
+  labs(x="Minimum individuals per PAH group",y="Minimum individuals at every site",fill="log10(positions + 1)")
+p2 <- ggplot(site_summary,aes(factor(individuals_present),positions,fill=factor(minimum_coverage))) +
+  geom_col(position="dodge") + facet_wrap(~site_name,scales="free_y") + theme_bw() +
+  labs(x="Individuals represented at site",y="Positions in two-group universe",fill="Minimum depth")
+p3 <- ggplot(pair_summary,aes(sample_a,sample_b,fill=log10(shared_positions+1))) + geom_tile() +
+  facet_wrap(~minimum_coverage) + scale_fill_viridis_c() + coord_equal() + theme_bw() +
+  labs(x=NULL,y=NULL,fill="log10(shared + 1)") + theme(axis.text.x=element_text(angle=90,hjust=1))
+print(p1);print(p2);print(p3)
+for(i in 1:3) ggsave(file.path(figures_dir,paste0(c("shared_position_rules","site_representation","pairwise_shared_positions")[i],"_",policy,".png")),list(p1,p2,p3)[[i]],width=14,height=8,dpi=300)
+writeLines(capture.output(sessionInfo()),file.path(logs_dir,paste0("verified_shared_positions_",paste(thresholds,collapse="_"),"_",policy,"_session.txt")))
+```
+
+## 9. Decision checkpoint
+
+Review counts for all 24 individuals, at least 6 or 9 individuals per group, and at least 1, 2 or 3 per site. Counts alone do not establish identical coordinate sets across thresholds; nesting is expected from identical fixed raw-count criteria. Pairwise overlaps are conditional on the two-group universe, not all pairwise genomic positions. Do not normalize or run differential tests yet. Confirm the CpG-only extraction and assembly accession before interpreting genomic features.
+
