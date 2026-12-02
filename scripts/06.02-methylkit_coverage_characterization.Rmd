@@ -161,30 +161,249 @@ print(group_retention)
 ## 8. Visualization
 
 ```{r plots, fig.width=12, fig.height=8}
-plot_hist <- coverage_hist[, .(n = sum(n)), by = .(sample_code, site_name, pah_group, depth_bin = pmin(depth, plot_max_depth))]
-plot_hist[, pct := 100*n/sum(n), by = sample_code]
-p1 <- ggplot(plot_hist, aes(depth_bin, pct, fill = pah_group)) + geom_col() +
-  facet_wrap(~sample_code, ncol=6) + theme_bw() +
-  labs(x="Coverage (50 includes all higher depths)", y="Observed positions (%)", fill="PAH group")
-p2 <- ggplot(retention, aes(minimum_coverage, retained_pct, group=sample_code, colour=pah_group)) +
-  geom_line() + geom_point() + facet_wrap(~site_name) + theme_bw() +
-  scale_x_continuous(breaks=thresholds) + labs(x="Minimum coverage", y="Positions retained (%)", colour="PAH group")
-p3 <- ggplot(retention, aes(factor(minimum_coverage), factor(sample_code, levels=rev(metadata$sample_code)), fill=retained_pct)) +
-  geom_tile() + scale_fill_viridis_c(limits=c(0,100)) + theme_bw() + labs(x="Minimum coverage", y="Sample", fill="Retained (%)")
-p4 <- ggplot(coverage_summary, aes(weighted_methylation_pct, unweighted_methylation_pct, colour=pah_group)) +
-  geom_abline(slope=1, intercept=0, linetype=2) + geom_point(size=3) + theme_bw() +
-  labs(x="Read-weighted methylation (%)", y="Locus-weighted methylation (%)", colour="PAH group")
-p5 <- ggplot(retention, aes(minimum_coverage, weighted_methylation_pct, group=sample_code, colour=pah_group)) +
-  geom_line() + geom_point() + facet_wrap(~site_name) + theme_bw() +
-  labs(x="Minimum coverage", y="Read-weighted methylation (%)", colour="PAH group")
-p6 <- ggplot(coverage_summary, aes(sample_code, mean_coverage, colour=pah_group)) +
-  geom_point(size=3) + geom_point(aes(y=median_coverage), shape=17, size=3) + theme_bw() +
-  theme(axis.text.x=element_text(angle=90, hjust=1)) +
-  labs(x="Sample", y="Coverage (circle: mean; triangle: median)", colour="PAH group")
-plots <- list(coverage_histograms=p1, retention_curves=p2, retention_heatmap=p3,
-              weighted_unweighted=p4, methylation_by_threshold=p5, mean_median_coverage=p6)
+
+library(ggrepel)
+# --------------------------------------------------
+# Prepare plotting data
+# --------------------------------------------------
+
+plot_hist <- coverage_hist[, .(n = sum(n)), 
+  by = .(
+    sample_code, 
+    site_name, 
+    pah_group, 
+    depth_bin = pmin(depth, plot_max_depth)
+  )
+]
+
+plot_hist[, pct := 100 * n / sum(n), by = sample_code]
+
+# Identify the final point of each sample trajectory
+# Used to label individual lines in p2 and p5
+
+line_labels <- retention[
+  minimum_coverage == max(minimum_coverage),
+  by = sample_code
+]
+
+
+# --------------------------------------------------
+# P1: Individual coverage histograms
+# --------------------------------------------------
+
+p1 <- ggplot(
+  plot_hist, 
+  aes(depth_bin, pct, fill = pah_group)
+) +
+  geom_col() +
+  facet_wrap(~sample_code, ncol = 6) +
+  theme_bw() +
+  labs(
+    title = "Coverage distributions by individual",
+    x = paste0(
+      "Coverage (", plot_max_depth,
+      " includes all higher depths)"
+    ),
+    y = "Observed positions (%)",
+    fill = "PAH group"
+  )
+
+
+# --------------------------------------------------
+# P2: Coverage retention curves by site
+# --------------------------------------------------
+
+p2 <- ggplot(
+  retention, 
+  aes(
+    minimum_coverage, 
+    retained_pct, 
+    group = sample_code, 
+    colour = pah_group
+  )
+) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 1.8) +
+  geom_text_repel(
+    data = line_labels,
+    aes(label = sample_code),
+    direction = "y",
+    nudge_x = 1,
+    hjust = 0,
+    size = 3,
+    box.padding = 0.3,
+    point.padding = 0.2,
+    min.segment.length = 0,
+    max.overlaps = Inf,
+    seed = 42,
+    show.legend = FALSE
+  ) +
+  facet_wrap(~site_name) +
+  scale_x_continuous(
+    breaks = thresholds,
+    expand = expansion(mult = c(0.05, 0.30))
+  ) +
+  theme_bw() +
+  labs(
+    title = "Coverage retention across minimum thresholds",
+    subtitle = "Individual sample trajectories grouped by site",
+    x = "Minimum coverage",
+    y = "Positions retained (%)",
+    colour = "PAH group"
+  )
+
+
+# --------------------------------------------------
+# P3: Coverage retention heatmap
+# --------------------------------------------------
+
+p3 <- ggplot(
+  retention, 
+  aes(
+    factor(minimum_coverage), 
+    factor(sample_code, levels = rev(metadata$sample_code)), 
+    fill = retained_pct
+  )
+) +
+  geom_tile() +
+  scale_fill_viridis_c(limits = c(0, 100)) +
+  theme_bw() +
+  labs(
+    title = "Coverage retention by individual and threshold",
+    x = "Minimum coverage",
+    y = "Sample",
+    fill = "Retained (%)"
+  )
+
+
+# --------------------------------------------------
+# P4: Weighted versus unweighted methylation
+# --------------------------------------------------
+
+p4 <- ggplot(
+  coverage_summary, 
+  aes(
+    weighted_methylation_pct, 
+    unweighted_methylation_pct, 
+    colour = pah_group
+  )
+) +
+  geom_abline(
+    slope = 1, 
+    intercept = 0, 
+    linetype = 2,
+    colour = "grey50"
+  ) +
+  geom_point(size = 3) +
+  geom_text_repel(
+    aes(label = sample_code),
+    size = 3,
+    box.padding = 0.4,
+    point.padding = 0.3,
+    max.overlaps = Inf,
+    min.segment.length = 0,
+    seed = 42,
+    show.legend = FALSE
+  ) +
+  theme_bw() +
+  labs(
+    title = "Comparison of methylation estimation methods",
+    x = "Read-weighted methylation (%)",
+    y = "Locus-weighted methylation (%)",
+    colour = "PAH group"
+  )
+
+
+# --------------------------------------------------
+# P5: Methylation across coverage thresholds
+# --------------------------------------------------
+
+p5 <- ggplot(
+  retention, 
+  aes(
+    minimum_coverage, 
+    weighted_methylation_pct, 
+    group = sample_code, 
+    colour = pah_group
+  )
+) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 1.8) +
+  geom_text_repel(
+    data = line_labels,
+    aes(label = sample_code),
+    direction = "y",
+    nudge_x = 1,
+    hjust = 0,
+    size = 3,
+    box.padding = 0.3,
+    point.padding = 0.2,
+    min.segment.length = 0,
+    max.overlaps = Inf,
+    seed = 42,
+    show.legend = FALSE
+  ) +
+  facet_wrap(~site_name) +
+  scale_x_continuous(
+    breaks = thresholds,
+    expand = expansion(mult = c(0.05, 0.30))
+  ) +
+  theme_bw() +
+  labs(
+    title = "Methylation sensitivity to coverage thresholds",
+    subtitle = "Individual sample trajectories grouped by site",
+    x = "Minimum coverage",
+    y = "Read-weighted methylation (%)",
+    colour = "PAH group"
+  )
+
+
+# --------------------------------------------------
+# P6: Mean and median coverage
+# --------------------------------------------------
+
+p6 <- ggplot(
+  coverage_summary, 
+  aes(sample_code, mean_coverage, colour = pah_group)
+) +
+  geom_point(aes(shape = "Mean"), size = 3) +
+  geom_point(
+    aes(y = median_coverage, shape = "Median"), 
+    size = 3
+  ) +
+  scale_shape_manual(
+    values = c("Mean" = 16, "Median" = 17)
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1)
+  ) +
+  labs(
+    title = "Mean and median coverage by individual",
+    x = "Sample",
+    y = "Coverage",
+    colour = "PAH group",
+    shape = "Coverage statistic"
+  )
+
+
+# --------------------------------------------------
+# Assemble and display plots
+# --------------------------------------------------
+
+plots <- list(
+  coverage_histograms = p1,
+  retention_curves = p2,
+  retention_heatmap = p3,
+  weighted_unweighted = p4,
+  methylation_by_threshold = p5,
+  mean_median_coverage = p6
+)
+
 for (p in plots) print(p)
+
 ```
+
 
 ## 9. Export
 
