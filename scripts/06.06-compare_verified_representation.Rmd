@@ -58,12 +58,71 @@ stopifnot(nrow(metadata)==24L, !anyNA(metadata$sample_code), !anyDuplicated(meta
           all(table(metadata$treatment)==12L))
 stopifnot(all(tapply(metadata$treatment, metadata$site_name, function(x) length(unique(x)))==1L))
 source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
-coverage_checkpoint <- readRDS(file.path(qc_dir,"coverage_source_checkpoint.rds"))
-stopifnot(identical(coverage_checkpoint$source,source_fingerprint(metadata$path_cov_raw)),
- identical(coverage_checkpoint$histogram,source_fingerprint(file.path(qc_dir,"coverage_depth_frequencies.csv"))))
-h <- fread(file.path(qc_dir,"coverage_depth_frequencies.csv"))
-stopifnot(setequal(h$sample_code,metadata$sample_code), !anyDuplicated(h[,.(sample_code,depth)]), all(is.finite(h$depth)), all(h$depth>=1 & h$depth==floor(h$depth)), all(is.finite(h$n)), all(h$n>0 & h$n==floor(h$n)))
-source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
+
+# --------------------------------------------------
+# Validate coverage characterization checkpoint
+# --------------------------------------------------
+
+coverage_checkpoint <- readRDS(
+  file.path(qc_dir, "coverage_source_checkpoint.rds")
+)
+
+current_source <- source_fingerprint(
+  metadata$path_cov_raw
+)
+
+current_histogram <- source_fingerprint(
+  file.path(qc_dir, "coverage_depth_frequencies.csv")
+)
+
+stopifnot(
+  "Source coverage fingerprint mismatch" =
+    fingerprints_match(
+      coverage_checkpoint$source,
+      current_source
+    )
+)
+
+message("PASS: Source coverage fingerprints match.")
+
+stopifnot(
+  "Coverage histogram fingerprint mismatch" =
+    fingerprints_match(
+      coverage_checkpoint$histogram,
+      current_histogram
+    )
+)
+
+message("PASS: Coverage histogram fingerprint matches.")
+
+# Import validated histogram
+
+h <- fread(
+  file.path(qc_dir, "coverage_depth_frequencies.csv")
+)
+
+# Validate histogram contents
+
+stopifnot(
+  all(c("sample_code", "depth", "n",
+        "methylated", "sum_fraction") %in% names(h)),
+  setequal(h$sample_code, metadata$sample_code),
+  !anyDuplicated(h[, .(sample_code, depth)]),
+  all(is.finite(h$depth)),
+  all(h$depth >= 1 & h$depth == floor(h$depth)),
+  all(is.finite(h$n)),
+  all(h$n > 0 & h$n == floor(h$n)),
+  all(is.finite(h$methylated)),
+  all(h$methylated >= 0 &
+        h$methylated <= h$depth * h$n),
+  all(is.finite(h$sum_fraction)),
+  all(h$sum_fraction >= 0 &
+        h$sum_fraction <= h$n + 1e-8)
+)
+
+message("PASS: Coverage histogram contents validated.")
+message("PASS: 06.02 coverage checkpoint validated.")
+
 ```
 
 ## 4. Parameters and checkpoint validation

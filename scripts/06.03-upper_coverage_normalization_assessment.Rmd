@@ -55,11 +55,73 @@ stopifnot(nrow(metadata)==24L, !anyNA(metadata$sample_code), !anyDuplicated(meta
           length(unique(metadata$site_name))==6L, all(table(metadata$site_name)==4L),
           all(table(metadata$treatment)==12L))
 stopifnot(all(tapply(metadata$treatment, metadata$site_name, function(x) length(unique(x)))==1L))
-source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
-coverage_checkpoint <- readRDS(file.path(qc_dir,"coverage_source_checkpoint.rds"))
-stopifnot(identical(coverage_checkpoint$source,source_fingerprint(metadata$path_cov_raw)),
- identical(coverage_checkpoint$histogram,source_fingerprint(file.path(qc_dir,"coverage_depth_frequencies.csv"))))
-h <- fread(file.path(qc_dir, "coverage_depth_frequencies.csv"))
+# --------------------------------------------------
+# Validate coverage characterization checkpoint
+# --------------------------------------------------
+
+source(
+  file.path(
+    project_dir,
+    "scripts",
+    "phase2_verified_helpers.R"
+  )
+)
+
+coverage_checkpoint <- readRDS(
+  file.path(qc_dir, "coverage_source_checkpoint.rds")
+)
+
+current_source <- source_fingerprint(
+  metadata$path_cov_raw
+)
+
+current_histogram <- source_fingerprint(
+  file.path(qc_dir, "coverage_depth_frequencies.csv")
+)
+
+# Validate original source coverage files
+stopifnot(
+  "Source coverage fingerprint mismatch" =
+    fingerprints_match(
+      coverage_checkpoint$source,
+      current_source
+    )
+)
+
+message("PASS: Original source coverage fingerprints match.")
+
+# Validate characterization histogram
+stopifnot(
+  "Coverage histogram fingerprint mismatch" =
+    fingerprints_match(
+      coverage_checkpoint$histogram,
+      current_histogram
+    )
+)
+
+message("PASS: Coverage histogram fingerprint matches.")
+
+message("PASS: 06.02 coverage checkpoint validated.")
+
+# --------------------------------------------------
+# Load validated coverage-depth frequency data
+# --------------------------------------------------
+
+histogram_path <- file.path(
+  qc_dir,
+  "coverage_depth_frequencies.csv"
+)
+
+stopifnot(file.exists(histogram_path))
+
+h <- fread(histogram_path)
+
+# Preliminary inspection
+dim(h)
+names(h)
+head(h)
+
+message("PASS: Coverage-depth frequency table loaded.")
 ```
 
 # Validation
