@@ -1,5 +1,5 @@
 ---
-title: "06.0b — Verified coverage branches v2"
+title: "06.04-methylkit_filter_branches"
 output: html_document
 ---
 
@@ -7,22 +7,34 @@ output: html_document
 
 ```{r directories}
 project_dir <- normalizePath(getwd(), mustWork = TRUE)
-while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata_analysis.csv"))) {
   parent <- dirname(project_dir)
   if (identical(parent, project_dir)) stop("Project root not found")
   project_dir <- parent
 }
-metadata_dir <- file.path(project_dir, "00_metadata")
-qc_dir <- file.path(project_dir, "03_quality_control")
-tables_dir <- file.path(project_dir, "10_tables", "coverage_qc", "verified_v2")
-figures_dir <- file.path(project_dir, "09_figures", "coverage_qc", "verified_v2")
-logs_dir <- file.path(project_dir, "logs")
-for (d in c(tables_dir, figures_dir, logs_dir)) dir.create(d, recursive=TRUE, showWarnings=FALSE)
+metadata_dir <- file.path(project_dir,"00_metadata")
 external_drive <- "/Volumes/LabData"
-stopifnot(dir.exists(external_drive))
+mount_lines <- system2("/sbin/mount", stdout=TRUE)
+stopifnot(any(grepl(" on /Volumes/LabData (", mount_lines, fixed=TRUE)))
 external_work_dir <- file.path(external_drive, "mytilus_methylation_analysis")
-raw_file <- file.path(external_work_dir, "02_methylkit_objects", "raw_cov1", "methyl_raw_cov1.rds")
-filtered_root <- file.path(external_work_dir, "04_filtered_data_verified")
+stopifnot(dir.exists(external_work_dir), file.access(external_work_dir, 2)==0)
+analysis_dir <- external_work_dir
+# Fresh downstream namespace; preserve yesterday's data and original raw import.
+run_dir <- file.path(analysis_dir, "runs", "2026-12-02_verified")
+qc_dir <- file.path(run_dir, "03_quality_control")
+tables_dir <- file.path(run_dir, "10_tables", "coverage_qc")
+figures_dir <- file.path(run_dir, "09_figures", "coverage_qc")
+logs_dir <- file.path(run_dir, "logs")
+inventory_dir <- file.path(run_dir, "01_file_inventory")
+for (d in c(qc_dir,tables_dir,figures_dir,logs_dir,inventory_dir)) {
+  dir.create(d, recursive=TRUE, showWarnings=FALSE)
+  stopifnot(dir.exists(d), file.access(d,2)==0)
+}
+raw_db_dir <- file.path(analysis_dir,"02_methylkit_objects","raw_cov1")
+raw_object_file <- file.path(raw_db_dir,"methyl_raw_cov1.rds")
+raw_file <- raw_object_file
+filtered_root <- file.path(run_dir,"04_filtered_data_verified")
+cat("Analytical outputs:",run_dir,"\nR temporary directory:",tempdir(),"\n")
 ```
 
 ## 2. Packages
@@ -44,6 +56,10 @@ stopifnot(nrow(metadata)==24L, !anyNA(metadata$sample_code), !anyDuplicated(meta
           length(unique(metadata$site_name))==6L, all(table(metadata$site_name)==4L),
           all(table(metadata$treatment)==12L))
 stopifnot(all(tapply(metadata$treatment, metadata$site_name, function(x) length(unique(x)))==1L))
+source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
+coverage_checkpoint <- readRDS(file.path(qc_dir,"coverage_source_checkpoint.rds"))
+stopifnot(identical(coverage_checkpoint$source,source_fingerprint(metadata$path_cov_raw)),
+ identical(coverage_checkpoint$histogram,source_fingerprint(file.path(qc_dir,"coverage_depth_frequencies.csv"))))
 h <- fread(file.path(qc_dir,"coverage_depth_frequencies.csv"))
 stopifnot(setequal(h$sample_code,metadata$sample_code), !anyDuplicated(h[,.(sample_code,depth)]), all(is.finite(h$depth)), all(h$depth>=1 & h$depth==floor(h$depth)), all(is.finite(h$n)), all(h$n>0 & h$n==floor(h$n)))
 source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
@@ -62,13 +78,16 @@ if(!file.exists(baseline_file)) {
     cat("Auditing raw database",metadata$sample_code[i],"\n")
     scan_raw(raw_paths[i],metadata$sample_code[i],1L,baseline=TRUE)
   })
-  raw_audit <- list(hist=rbindlist(lapply(a,`[[`,"hist")),summary=rbindlist(lapply(a,`[[`,"summary")),fingerprint=raw_fingerprint)
+  raw_audit <- list(hist=rbindlist(lapply(a,`[[`,"hist")),summary=rbindlist(lapply(a,`[[`,"summary")),fingerprint=raw_fingerprint,source=coverage_checkpoint$source,histogram=coverage_checkpoint$histogram)
   atomic_rds(raw_audit,baseline_file)
 } else raw_audit <- readRDS(baseline_file)
-stopifnot(identical(raw_audit$fingerprint,raw_fingerprint))
+stopifnot(identical(raw_audit$fingerprint,raw_fingerprint), identical(raw_audit$source,coverage_checkpoint$source), identical(raw_audit$histogram,coverage_checkpoint$histogram))
 raw_hist <- raw_audit$hist
 fwrite(raw_audit$summary,file.path(tables_dir,"raw_baseline_audit.csv"))
 print(raw_audit$summary)
+if(any(raw_audit$summary$source_minus_raw!=0)) {
+  stop("Source/import discrepancy detected. Review raw_baseline_audit.csv before proceeding.")
+}
 cat("Original database paths and actual depth histograms verified.\n")
 ```
 
@@ -109,7 +128,8 @@ for(k in thresholds) {
       cat("Verifying actual coverage:",metadata$sample_code[i],"cov",k,"\n")
       a <- scan_raw(paths[i],metadata$sample_code[i],k,upper_cap,reference=raw_hist)
       a[,cached_records:=as.numeric(slot(x[[i]],"num.records"))]
-      stopifnot(abs(a$retained_records-a$cached_records)<=1); a
+      if(abs(a$retained_records-a$cached_records)>1) stop("Unexpected cached count discrepancy")
+      a[,cached_minus_actual:=cached_records-retained_records]; a
     }))
     checks[,`:=`(minimum_coverage=k,policy=policy,object_file=rds,database_path=paths,database_bytes=file.info(paths)$size,branch_elapsed_seconds=as.numeric(difftime(Sys.time(),start,units="secs")))]
     cp <- list(object=x,settings=settings,source_fingerprint=raw_fingerprint,fingerprint=fingerprint(paths),manifest=checks)

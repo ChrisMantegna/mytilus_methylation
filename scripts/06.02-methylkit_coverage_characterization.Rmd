@@ -1,5 +1,5 @@
 ---
-title: "06.2 — Methylation coverage characterization"
+title: "06.02-methylkit_coverage_characterization"
 output: html_document
 ---
 
@@ -9,20 +9,34 @@ This document characterizes the original deduplicated coverage files before sele
 
 ```{r directories}
 project_dir <- normalizePath(getwd(), mustWork = TRUE)
-while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata_analysis.csv"))) {
   parent <- dirname(project_dir)
   if (identical(parent, project_dir)) stop("Project root not found")
   project_dir <- parent
 }
-metadata_dir <- file.path(project_dir, "00_metadata")
-qc_dir <- file.path(project_dir, "03_quality_control")
-figures_dir <- file.path(project_dir, "09_figures", "coverage_qc")
-tables_dir <- file.path(project_dir, "10_tables", "coverage_qc")
-logs_dir <- file.path(project_dir, "logs")
-raw_db_dir <- "/Volumes/LabData/mytilus_methylation_analysis/02_methylkit_objects/raw_cov1"
-raw_object_file <- file.path(raw_db_dir, "methyl_raw_cov1.rds")
-for (d in c(qc_dir, figures_dir, tables_dir, logs_dir))
-  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+metadata_dir <- file.path(project_dir,"00_metadata")
+external_drive <- "/Volumes/LabData"
+mount_lines <- system2("/sbin/mount", stdout=TRUE)
+stopifnot(any(grepl(" on /Volumes/LabData (", mount_lines, fixed=TRUE)))
+external_work_dir <- file.path(external_drive, "mytilus_methylation_analysis")
+stopifnot(dir.exists(external_work_dir), file.access(external_work_dir, 2)==0)
+analysis_dir <- external_work_dir
+# Fresh downstream namespace; preserve yesterday's data and original raw import.
+run_dir <- file.path(analysis_dir, "runs", "2026-12-02_verified")
+qc_dir <- file.path(run_dir, "03_quality_control")
+tables_dir <- file.path(run_dir, "10_tables", "coverage_qc")
+figures_dir <- file.path(run_dir, "09_figures", "coverage_qc")
+logs_dir <- file.path(run_dir, "logs")
+inventory_dir <- file.path(run_dir, "01_file_inventory")
+for (d in c(qc_dir,tables_dir,figures_dir,logs_dir,inventory_dir)) {
+  dir.create(d, recursive=TRUE, showWarnings=FALSE)
+  stopifnot(dir.exists(d), file.access(d,2)==0)
+}
+raw_db_dir <- file.path(analysis_dir,"02_methylkit_objects","raw_cov1")
+raw_object_file <- file.path(raw_db_dir,"methyl_raw_cov1.rds")
+raw_file <- raw_object_file
+filtered_root <- file.path(run_dir,"04_filtered_data_verified")
+cat("Analytical outputs:",run_dir,"\nR temporary directory:",tempdir(),"\n")
 ```
 
 ## 2. Packages
@@ -51,6 +65,9 @@ stopifnot(nrow(metadata) == 24, !anyNA(metadata$sample_code),
           identical(as.integer(getTreatment(methyl_raw)), as.integer(metadata$treatment)))
 db_paths <- unlist(lapply(methyl_raw, getDBPath))
 stopifnot(length(db_paths) == 24, all(file.exists(db_paths)))
+source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
+db_paths <- check_raw(methyl_raw,raw_db_dir)
+source_before <- source_fingerprint(metadata$path_cov_raw)
 print(table(metadata$site_name, metadata$pah_group))
 ```
 
@@ -172,6 +189,7 @@ for (p in plots) print(p)
 ## 9. Export
 
 ```{r export}
+stopifnot(identical(source_before,source_fingerprint(metadata$path_cov_raw)))
 fwrite(coverage_hist, file.path(qc_dir, "coverage_depth_frequencies.csv"))
 fwrite(coverage_summary, file.path(tables_dir, "coverage_summary.csv"))
 fwrite(retention, file.path(tables_dir, "coverage_retention_by_sample.csv"))
@@ -182,3 +200,7 @@ writeLines(capture.output(sessionInfo()), file.path(logs_dir, "coverage_qc_sessi
 ```
 
 
+
+```{r checkpoint}
+saveRDS(list(source=source_before, histogram=source_fingerprint(file.path(qc_dir,"coverage_depth_frequencies.csv"))),file.path(qc_dir,"coverage_source_checkpoint.rds"))
+```

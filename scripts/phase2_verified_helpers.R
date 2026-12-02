@@ -5,14 +5,17 @@ inside <- function(paths, dir) {
   paths
 }
 check_index <- function(paths) {
-  stopifnot(all(file.exists(paths)), all(file.exists(paste0(paths,".tbi")) | file.exists(paste0(paths,".csi"))))
+  stopifnot(all(file.exists(paths)),all(file.info(paths)$size>0), all(file.exists(paste0(paths,".tbi")) | file.exists(paste0(paths,".csi"))))
+  for(p in paths) {
+    tf <- Rsamtools::TabixFile(p); open(tf); tryCatch(stopifnot(length(Rsamtools::seqnamesTabix(tf))>0),finally=close(tf))
+  }
   invisible(paths)
 }
 check_raw <- function(x, dir) {
   stopifnot(inherits(x,"methylRawListDB"), length(x)==24L,
     identical(as.character(unlist(getSampleID(x))),as.character(metadata$sample_code)),
     identical(as.integer(getTreatment(x)),as.integer(metadata$treatment)))
-  paths <- inside(unlist(getDBPath(x),use.names=FALSE),dir)
+  paths <- inside(unlist(lapply(x,getDBPath),use.names=FALSE),dir)
   stopifnot(length(paths)==24L,!anyDuplicated(paths))
   check_index(paths); paths
 }
@@ -69,5 +72,11 @@ fingerprint <- function(paths) {
   idx <- ifelse(file.exists(paste0(paths,".tbi")),paste0(paths,".tbi"),paste0(paths,".csi"))
   p <- c(paths,idx); f <- file.info(p)
   stopifnot(!anyNA(f$size),!anyNA(f$mtime))
+  data.table(path=p,bytes=f$size,mtime=as.numeric(f$mtime))
+}
+
+source_fingerprint <- function(paths) {
+  p <- normalizePath(paths,mustWork=TRUE); f <- file.info(p)
+  stopifnot(all(f$size>0),!anyNA(f$mtime))
   data.table(path=p,bytes=f$size,mtime=as.numeric(f$mtime))
 }
