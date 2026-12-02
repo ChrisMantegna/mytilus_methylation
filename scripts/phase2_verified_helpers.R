@@ -80,3 +80,45 @@ source_fingerprint <- function(paths) {
   stopifnot(all(f$size>0),!anyNA(f$mtime))
   data.table(path=p,bytes=f$size,mtime=as.numeric(f$mtime))
 }
+
+# --------------------------------------------------
+# Compare file fingerprints
+# --------------------------------------------------
+# Compare actual file properties rather than internal
+# data.table attributes that may change following
+# serialization and reopening of RDS files.
+#
+# Retains exact comparison of paths, file sizes,
+# modification timestamps and file order.
+
+fingerprints_match <- function(saved, current) {
+  
+  required_columns <- c("path", "bytes", "mtime")
+  
+  if (!all(required_columns %in% names(saved)) ||
+      !all(required_columns %in% names(current))) {
+    return(FALSE)
+  }
+  
+  if (nrow(saved) != nrow(current)) {
+    return(FALSE)
+  }
+  
+  if (anyNA(saved[, required_columns, with = FALSE]) ||
+      anyNA(current[, required_columns, with = FALSE])) {
+    return(FALSE)
+  }
+  
+  identical(
+    as.character(saved$path),
+    as.character(current$path)
+  ) &&
+    identical(
+      as.numeric(saved$bytes),
+      as.numeric(current$bytes)
+    ) &&
+    identical(
+      as.numeric(saved$mtime),
+      as.numeric(current$mtime)
+    )
+}
