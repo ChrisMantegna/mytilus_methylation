@@ -1,0 +1,105 @@
+---
+title: "06.3 — Three coverage branches"
+output: html_document
+---
+
+# Directory assignments
+
+```{r directories}
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+  parent <- dirname(project_dir)
+  if (identical(parent, project_dir)) stop("Project root not found")
+  project_dir <- parent
+}
+metadata_dir <- file.path(project_dir, "00_metadata")
+qc_dir <- file.path(project_dir, "03_quality_control")
+tables_dir <- file.path(project_dir, "10_tables", "coverage_qc")
+figures_dir <- file.path(project_dir, "09_figures", "coverage_qc")
+logs_dir <- file.path(project_dir, "logs")
+for (d in c(tables_dir, figures_dir, logs_dir)) dir.create(d, recursive=TRUE, showWarnings=FALSE)
+external_drive <- "/Volumes/LabData"
+stopifnot(dir.exists(external_drive))
+external_work_dir <- file.path(external_drive, "mytilus_methylation_analysis")
+raw_file <- file.path(external_work_dir, "02_methylkit_objects", "raw_cov1", "methyl_raw_cov1.rds")
+filtered_root <- file.path(external_work_dir, "04_filtered_data")
+```
+
+# Load Packages
+
+```{r packages}
+library(methylKit)
+library(data.table)
+```
+
+# Load Data
+
+```{r data}
+metadata <- read.csv(file.path(metadata_dir, "metadata_analysis.csv"), stringsAsFactors=FALSE)
+stopifnot(nrow(metadata)==24L, !anyNA(metadata$sample_code), !anyDuplicated(metadata$sample_code),
+          !anyNA(metadata$site_name), !anyNA(metadata$treatment), all(metadata$treatment %in% 0:1),
+          all(metadata$pah_group %in% c("High", "Low")),
+          all(metadata$treatment == ifelse(metadata$pah_group=="High", 1L, 0L)),
+          length(unique(metadata$site_name))==6L, all(table(metadata$site_name)==4L),
+          all(table(metadata$treatment)==12L))
+stopifnot(all(tapply(metadata$treatment, metadata$site_name, function(x) length(unique(x)))==1L))
+methyl_raw <- readRDS(raw_file)
+```
+
+# Validate
+
+```{r validate}
+check_raw <- function(x) {
+  stopifnot(inherits(x,"methylRawListDB"), length(x)==24L,
+    identical(as.character(unlist(getSampleID(x))),as.character(metadata$sample_code)),
+    identical(as.integer(getTreatment(x)),as.integer(metadata$treatment)))
+  paths <- unlist(lapply(x,getDBPath),use.names=FALSE)
+  stopifnot(all(file.exists(paths)),all(file.exists(paste0(paths,".tbi")) | file.exists(paste0(paths,".csi"))))
+  invisible(paths)
+}
+check_raw(methyl_raw)
+```
+
+# Parameters
+
+Start with raw-count branches, no upper cap, to isolate minimum coverage. If review warrants a common absolute cap, set `upper_cap` to that integer and run again; separate policy paths prevent overwriting. This does not implement a sample-specific percentile filter. No normalization at this stage.
+
+```{r parameters}
+thresholds <- c(3L,5L,10L) # optionally run 5L first as a pilot
+upper_cap <- NULL # e.g. 54L, only after reviewing diagnostics
+chunk_size <- 250000L
+stopifnot(is.null(upper_cap) || (length(upper_cap)==1L && is.finite(upper_cap) && upper_cap>=max(thresholds) && upper_cap==floor(upper_cap)))
+policy <- if(is.null(upper_cap)) "no_upper_cap" else paste0("max",upper_cap)
+```
+
+# Filter and save
+
+Run interactively. A successful existing checkpoint is reused after validating its settings; a partially populated directory without a checkpoint causes a stop rather than overwriting databases.
+
+```{r filter}
+manifest <- rbindlist(lapply(thresholds,function(k) {
+  d <- file.path(filtered_root,paste0("cov",k),policy,"filtered")
+  dir.create(d,recursive=TRUE,showWarnings=FALSE)
+  rds <- file.path(d,"methyl_filtered.rds")
+  settings <- list(minimum_coverage=k,upper_cap=upper_cap,policy=policy,source=raw_file)
+  start <- Sys.time()
+  if(file.exists(rds)) {
+    cp <- readRDS(rds); stopifnot(identical(cp$settings,settings)); x <- cp$object
+  } else {
+    if(length(list.files(d,all.files=TRUE,no..=TRUE))) stop("Partial output; inspect before retrying: ",d)
+    x <- filterByCoverage(methyl_raw,lo.count=k,lo.perc=NULL,hi.count=upper_cap,hi.perc=NULL,
+                         chunk.size=chunk_size,save.db=TRUE,dbdir=d)
+    check_raw(x)
+    saveRDS(list(object=x,settings=settings),rds)
+  }
+  paths <- check_raw(x)
+  data.table(minimum_coverage=k,policy=policy,sample_code=metadata$sample_code,
+             object_file=rds,database_path=paths,database_bytes=file.info(paths)$size,
+             retained_records=vapply(x,function(z) as.numeric(slot(z,"num.records")),numeric(1)),
+             branch_elapsed_seconds=as.numeric(difftime(Sys.time(),start,units="secs")))
+}))
+fwrite(manifest,file.path(tables_dir,paste0("filtered_manifest_",policy,".csv")))
+print(manifest[,.(total_records=sum(retained_records),n_samples=.N),by=minimum_coverage])
+writeLines(capture.output(sessionInfo()),file.path(logs_dir,paste0("filter_branches_",policy,"_session.txt")))
+```
+

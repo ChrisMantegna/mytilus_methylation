@@ -1,0 +1,25 @@
+"sample_id","sample_code","site_name","pah_group","read_pairs","unique_pairs","mapping_pct","cpg_pct","chg_pct","chh_pct","mapping_metadata_pct","mapping_difference_pp","cpg_difference_pp","chg_difference_pp","chh_difference_pp"
+"69M_R1","EB60","Elliot Bay, Myrtle Edwards","High",NA,NA,NA,NA,NA,NA,46.3,NA,NA,NA,NA
+"70M_R1","EB61","Elliot Bay, Myrtle Edwards","High",93441062,43221249,46.3,11.9,0.7,0.9,46.3,0,0,0,0
+"71M_R1","EB62","Elliot Bay, Myrtle Edwards","High",90014376,41967588,46.6,11,0.7,0.9,46.6,0,0,0,0
+"72M_R1","EB63","Elliot Bay, Myrtle Edwards","High",91378221,42759516,46.8,10.9,0.7,0.8,46.8,0,0,0,0
+"78M_R1","SA40","Seattle Aquarium, Pier 59","High",97178680,45506596,46.8,10.9,0.7,0.8,46.8,0,0,0,0
+"79M_R1","SA41","Seattle Aquarium, Pier 59","High",88255563,42261045,47.9,11.3,0.7,0.9,47.9,0,0,0,0
+"80M_R1","SA42","Seattle Aquarium, Pier 59","High",91925740,43558816,47.4,11.6,0.7,0.9,47.4,0,0,0,0
+"81M_R1","SA43","Seattle Aquarium, Pier 59","High",90585236,42698652,47.1,10.4,0.7,0.8,47.1,0,0,0,0
+"92M_R1","SC50","Smith Cove, Terminal 91","High",92391147,44332498,48,10.4,0.7,0.8,48,0,0,0,0
+"93M_R1","SC51","Smith Cove, Terminal 91","High",91314426,43273964,47.4,11,0.7,0.8,47.4,0,0,0,0
+"94M_R1","SC52","Smith Cove, Terminal 91","High",94656912,44134475,46.6,11.2,0.7,0.9,46.6,0,0,0,0
+"95M_R1","SC53","Smith Cove, Terminal 91","High",85373498,40379552,47.3,11.7,0.8,0.9,47.3,0,0,0,0
+"105M_R1","HC20","Hood Canal Holly","Low",NA,NA,NA,NA,NA,NA,47.1,NA,NA,NA,NA
+"106M_R1","HC21","Hood Canal Holly","Low",87467709,41582899,47.5,11.7,0.7,0.8,47.5,0,0,0,0
+"107M_R1","HC22","Hood Canal Holly","Low",93737413,44565069,47.5,11.9,0.8,0.9,47.5,0,0,0,0
+"109M_R1","HC23","Hood Canal Holly","Low",92411207,44021856,47.6,11.5,0.7,0.9,47.6,0,0,0,0
+"239M_R1","AP10","Aiston Preserve","Low",107137439,50928730,47.5,11.9,0.8,0.9,47.5,0,0,0,0
+"240M_R1","AP11","Aiston Preserve","Low",87669655,40751676,46.5,12.4,0.8,0.9,46.5,0,0,0,0
+"241M_R1","AP12","Aiston Preserve","Low",86300013,40950843,47.5,10.8,0.7,0.9,47.5,0,0,0,0
+"242M_R1","AP13","Aiston Preserve","Low",85988054,39335131,45.7,11.9,0.8,1,45.7,0,0,0,0
+"269M_R1","BS30","Broad Spit, Fisherman's Point","Low",96136787,45894899,47.7,10.9,0.7,0.8,47.7,0,0,0,0
+"270M_R1","BS31","Broad Spit, Fisherman's Point","Low",99100168,46481982,46.9,10.5,0.7,0.9,46.9,0,0,0,0
+"271M_R1","BS32","Broad Spit, Fisherman's Point","Low",90637895,43063565,47.5,11.3,0.7,0.8,47.5,0,0,0,0
+"272M_R1","BS33","Broad Spit, Fisherman's Point","Low",NA,NA,NA,NA,NA,NA,47.3,NA,NA,NA,NA

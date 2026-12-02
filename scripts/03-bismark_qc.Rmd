@@ -1,0 +1,122 @@
+---
+title: "Bismark alignment QC"
+output: html_document
+---
+
+## 1. Directory assignments
+
+```{r}
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+  parent <- dirname(project_dir)
+  if (identical(parent, project_dir)) stop("Project root not found")
+  project_dir <- parent
+}
+metadata_dir <- file.path(project_dir, "00_metadata")
+inventory_dir <- file.path(project_dir, "01_file_inventory")
+qc_dir <- file.path(project_dir, "03_quality_control")
+logs_dir <- file.path(project_dir, "logs")
+figures_dir <- file.path(project_dir, "09_figures")
+for (d in c(inventory_dir, qc_dir, logs_dir, figures_dir))
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+# EDIT if alignment reports are stored outside the inventoried parent.
+report_dir <- ""
+```
+
+## 2. Packages
+
+```{r}
+library(utils)
+library(stats)
+library(graphics)
+library(grDevices)
+```
+
+## 3. Data loading
+
+```{r}
+metadata <- read.csv(file.path(metadata_dir, "metadata_analysis.csv"), stringsAsFactors = FALSE)
+if (nzchar(report_dir)) {
+  stopifnot(dir.exists(report_dir))
+  reports <- list.files(report_dir, pattern = "_bismark_bt2_PE_report\\.txt$", recursive = TRUE, full.names = TRUE)
+  metadata$path_alignment_report <- vapply(metadata$sample_id, function(id) {
+    hits <- reports[startsWith(basename(reports), paste0(id, "."))]
+    if (length(hits) == 1L) hits else NA_character_
+  }, character(1))
+}
+```
+
+## 4. Alignment QC
+
+Alignment percentages are not post-deduplication methylation estimates. Where reports are missing, existing metadata values are retained for plots and report-derived fields remain missing.
+
+```{r}
+extract_value <- function(lines, prefix) {
+  hit <- lines[startsWith(lines, prefix)]
+  if (length(hit) != 1L) return(NA_real_)
+  as.numeric(gsub("[% ,]", "", trimws(sub("^[^:]*:", "", hit))))
+}
+fields <- c(read_pairs = "Sequence pairs analysed in total:",
+            unique_pairs = "Number of paired-end alignments with a unique best hit:",
+            mapping_pct = "Mapping efficiency:",
+            cpg_pct = "C methylated in CpG context:",
+            chg_pct = "C methylated in CHG context:",
+            chh_pct = "C methylated in CHH context:")
+qc <- metadata[c("sample_id", "sample_code", "site_name", "pah_group")]
+for (nm in names(fields)) qc[[nm]] <- NA_real_
+for (i in seq_len(nrow(metadata))) {
+  f <- metadata$path_alignment_report[i]
+  if (!is.na(f) && file.exists(f)) {
+    lines <- readLines(f, warn = FALSE)
+    for (nm in names(fields)) qc[i, nm] <- extract_value(lines, fields[[nm]])
+  }
+}
+qc$mapping_metadata_pct <- metadata$mapping_efficiency_pct
+qc$mapping_difference_pp <- qc$mapping_pct - qc$mapping_metadata_pct
+qc$cpg_difference_pp <- qc$cpg_pct - metadata$alignment_cpg_methylation_pct
+qc$chg_difference_pp <- qc$chg_pct - metadata$alignment_chg_methylation_pct
+qc$chh_difference_pp <- qc$chh_pct - metadata$alignment_chh_methylation_pct
+print(qc)
+write.csv(qc, file.path(qc_dir, "alignment_qc.csv"), row.names = FALSE)
+if (any(abs(as.matrix(qc[grep("difference_pp$", names(qc))])) > 0.11, na.rm = TRUE))
+  warning("Metadata/report mismatch; investigate before importing")
+metrics <- c("mapping_efficiency_pct", "alignment_cpg_methylation_pct",
+             "alignment_chg_methylation_pct", "alignment_chh_methylation_pct")
+qc_summary <- do.call(rbind, lapply(metrics, function(m) {
+  x <- metadata[[m]]
+  data.frame(metric = m, n = sum(!is.na(x)), min = min(x, na.rm = TRUE),
+             mean = mean(x, na.rm = TRUE), max = max(x, na.rm = TRUE))
+}))
+print(qc_summary)
+write.csv(qc_summary, file.path(qc_dir, "alignment_qc_summary.csv"), row.names = FALSE)
+```
+
+## 5. Visualization
+
+```{r}
+plot_qc <- function() {
+  old <- par(mfrow = c(2, 2), mar = c(8, 4, 3, 1))
+  on.exit(par(old))
+  for (m in metrics) {
+    barplot(metadata[[m]], names.arg = metadata$sample_code, las = 2,
+            col = ifelse(metadata$treatment == 1, "steelblue", "grey65"),
+            ylab = "Percent", main = m, cex.names = 0.65)
+  }
+}
+plot_qc()
+png(file.path(figures_dir, "alignment_qc.png"), width = 2200, height = 1600, res = 180)
+plot_qc()
+dev.off()
+```
+
+## 6. Pending QC
+
+Deduplication, splitting, M-bias and filtering summaries require inspection of their actual report formats. They are inventoried but not parsed in this version. No conversion-efficiency estimate is inferred from non-CpG methylation.
+
+
+## Reproducibility
+
+```{r}
+sessionInfo()
+```
+

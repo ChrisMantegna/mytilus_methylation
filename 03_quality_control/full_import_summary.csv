@@ -1,0 +1,2 @@
+"number_of_samples","input_size_gib","output_size_gib","elapsed_seconds","elapsed_minutes","minimum_coverage","object_class","methylkit_version","import_start","import_end"
+24,3.65865765698254,3.65275292750448,1344.584,22.4097333333333,1,"methylRawListDB","1.36.0","2026-12-01 16:25:18.167468","2026-12-01 16:47:43.074834"

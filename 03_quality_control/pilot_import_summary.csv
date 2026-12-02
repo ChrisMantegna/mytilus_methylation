@@ -1,0 +1,2 @@
+"sample_code","input_size_gib","output_size_gib","elapsed_seconds","elapsed_minutes","minimum_coverage","object_class","methylkit_version"
+"EB60",0.155105924233794,0.154788660816848,60.5529999999999,1.00921666666666,1,"methylRawDB","1.36.0"

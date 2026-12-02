@@ -1,0 +1,131 @@
+---
+title: "06.2 — Upper coverage and normalization assessment"
+output: html_document
+---
+
+# Directory assignments
+
+```{r directories}
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+  parent <- dirname(project_dir)
+  if (identical(parent, project_dir)) stop("Project root not found")
+  project_dir <- parent
+}
+metadata_dir <- file.path(project_dir, "00_metadata")
+qc_dir <- file.path(project_dir, "03_quality_control")
+tables_dir <- file.path(project_dir, "10_tables", "coverage_qc")
+figures_dir <- file.path(project_dir, "09_figures", "coverage_qc")
+logs_dir <- file.path(project_dir, "logs")
+for (d in c(tables_dir, figures_dir, logs_dir)) dir.create(d, recursive=TRUE, showWarnings=FALSE)
+```
+
+# Load Packages
+
+```{r packages}
+library(data.table)
+library(ggplot2)
+```
+
+# Load Data
+
+```{r data}
+metadata <- read.csv(file.path(metadata_dir, "metadata_analysis.csv"), stringsAsFactors=FALSE)
+stopifnot(nrow(metadata)==24L, !anyNA(metadata$sample_code), !anyDuplicated(metadata$sample_code),
+          !anyNA(metadata$site_name), !anyNA(metadata$treatment), all(metadata$treatment %in% 0:1),
+          all(metadata$pah_group %in% c("High", "Low")),
+          all(metadata$treatment == ifelse(metadata$pah_group=="High", 1L, 0L)),
+          length(unique(metadata$site_name))==6L, all(table(metadata$site_name)==4L),
+          all(table(metadata$treatment)==12L))
+stopifnot(all(tapply(metadata$treatment, metadata$site_name, function(x) length(unique(x)))==1L))
+h <- fread(file.path(qc_dir, "coverage_depth_frequencies.csv"))
+```
+
+# Validation
+
+```{r validate}
+stopifnot(all(c("sample_code","depth","n","methylated","sum_fraction") %in% names(h)),
+          setequal(h$sample_code, metadata$sample_code), !anyDuplicated(h[, .(sample_code, depth)]),
+          all(is.finite(h$depth)), all(h$depth>=1 & h$depth==floor(h$depth)),
+          all(is.finite(h$n)), all(h$n>0 & h$n==floor(h$n)),
+          all(h$methylated>=0 & h$methylated<=h$depth*h$n))
+setorder(h, sample_code, depth)
+h <- merge(h[, .(sample_code,depth,n,methylated,sum_fraction)],
+           as.data.table(metadata[,c("sample_code","site_name","pah_group")]), by="sample_code")
+```
+
+# Parameters and upper-tail assessment
+
+Percentiles use the full observed 1x distribution, not a distribution recalculated after each lower cutoff. Fixed caps are diagnostic candidates only. No genomic position is removed by this script.
+
+```{r tails}
+thresholds <- c(3L,5L,10L)
+quantiles <- h[, {
+  o <- order(depth); d <- depth[o]; cs <- cumsum(n[o]); total <- sum(n)
+  q <- function(p) d[which(cs >= p*total)[1L]]
+  .(q95=q(.95), q99=q(.99), q999=q(.999), max_depth=max(depth),
+    positions=total, reads=sum(depth*n))
+}, by=.(sample_code,site_name,pah_group)]
+# Common cap at the largest sample-specific 99.9th percentile, plus alternatives
+common_cap <- max(quantiles$q999)
+caps <- sort(unique(c(30, common_cap, 100, 500, Inf)))
+assessment <- rbindlist(lapply(thresholds,function(k) rbindlist(lapply(caps,function(cap) {
+  h[, {
+    lo <- depth>=k; keep <- lo & depth<=cap
+    nr <- sum(n[keep]); reads <- sum(depth[keep]*n[keep]); base_n <- sum(n[lo]); base_reads <- sum(depth[lo]*n[lo])
+    .(minimum_coverage=k, upper_cap=cap, retained_positions=nr,
+      pct_positions_removed_by_cap=100*(base_n-nr)/base_n,
+      pct_reads_removed_by_cap=100*(base_reads-reads)/base_reads,
+      mean_depth=reads/nr, weighted_methylation_pct=100*sum(methylated[keep])/reads)
+  }, by=.(sample_code,site_name,pah_group)]
+}))))
+# Also assess sample-specific q999 (not selected automatically)
+qmap <- setNames(quantiles$q999, quantiles$sample_code)
+per_sample <- rbindlist(lapply(thresholds,function(k) h[, {
+  cap <- qmap[[.BY$sample_code]]; lo <- depth>=k; keep <- lo & depth<=cap
+  .(minimum_coverage=k, upper_cap=cap, retained_positions=sum(n[keep]),
+    pct_positions_removed_by_cap=100*sum(n[lo & !keep])/sum(n[lo]),
+    pct_reads_removed_by_cap=100*sum(depth[lo & !keep]*n[lo & !keep])/sum(depth[lo]*n[lo]))
+},by=.(sample_code,site_name,pah_group)]))
+print(quantiles)
+print(assessment[, .(mean_position_loss=mean(pct_positions_removed_by_cap),
+                     mean_read_loss=mean(pct_reads_removed_by_cap)), by=.(minimum_coverage,upper_cap)])
+```
+
+# Normalization assessment
+
+Median/mean scaling factors below are diagnostic ratios to the across-sample median of the respective depth statistic, not a claim that they reproduce methylKit internal factors. Normalization changes counts; it is not performed here. Compare within each branch; raw counts are preserved for the initial site-representation assessment.
+
+```{r normalization}
+norm <- rbindlist(lapply(thresholds,function(k) h[depth>=k, {
+  o <- order(depth); d <- depth[o]; f <- n[o]; med <- d[which(cumsum(f)>=sum(f)/2)[1L]]
+  .(minimum_coverage=k, mean_depth=sum(d*f)/sum(f), median_depth=med, total_reads=sum(d*f), positions=sum(f))
+}, by=.(sample_code,site_name,pah_group)]))
+norm[, `:=`(median_depth_ratio=median(median_depth)/median_depth,
+           mean_depth_ratio=median(mean_depth)/mean_depth), by=minimum_coverage]
+print(norm)
+```
+
+# Visualization and exports
+
+```{r exports}
+tail_long <- melt(quantiles, id.vars=c("sample_code","site_name","pah_group"),
+  measure.vars=c("q95","q99","q999","max_depth"), variable.name="statistic", value.name="depth")
+p1 <- ggplot(tail_long,aes(sample_code,depth,colour=statistic)) + geom_point() + scale_y_log10() +
+  facet_wrap(~site_name,scales="free_x",ncol=3) + theme_bw() + labs(x=NULL,y="Depth (log scale)") +
+  theme(axis.text.x=element_text(angle=60,hjust=1))
+p2 <- ggplot(assessment[is.finite(upper_cap)],aes(factor(upper_cap),pct_reads_removed_by_cap,colour=pah_group)) +
+  geom_point(position=position_jitter(width=.08,height=0,seed=42)) + facet_wrap(~minimum_coverage) +
+  theme_bw() + labs(x="Maximum depth",y="Read observations removed (%)")
+p3 <- ggplot(norm,aes(sample_code,mean_depth_ratio,colour=pah_group)) + geom_point() +
+  geom_hline(yintercept=1,linetype=2) + facet_grid(minimum_coverage~site_name,scales="free_x",space="free_x") +
+  theme_bw() + labs(x=NULL,y="Diagnostic mean-depth scaling ratio") + theme(axis.text.x=element_text(angle=90))
+print(p1); print(p2); print(p3)
+for (i in seq_along(list(p1,p2,p3))) ggsave(file.path(figures_dir,c("upper_coverage_tails.png","upper_cap_read_loss.png","normalization_assessment.png")[i]),list(p1,p2,p3)[[i]],width=13,height=8,dpi=300)
+fwrite(quantiles,file.path(tables_dir,"upper_coverage_quantiles.csv"))
+fwrite(assessment,file.path(tables_dir,"upper_cap_sensitivity.csv"))
+fwrite(per_sample,file.path(tables_dir,"sample_q999_sensitivity.csv"))
+fwrite(norm,file.path(tables_dir,"normalization_assessment.csv"))
+writeLines(capture.output(sessionInfo()),file.path(logs_dir,"upper_coverage_session.txt"))
+```
+

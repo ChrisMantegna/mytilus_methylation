@@ -1,0 +1,325 @@
+---
+title: "06.0-pilot_methylKit_import"
+output: html_document
+---
+
+# Directory Assignments
+```{r}
+
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+
+while (!file.exists(
+  file.path(project_dir, "00_metadata", "metadata.csv")
+)) {
+  parent <- dirname(project_dir)
+
+  if (identical(parent, project_dir)) {
+    stop("Project root not found")
+  }
+
+  project_dir <- parent
+}
+
+metadata_dir <- file.path(project_dir, "00_metadata")
+inventory_dir <- file.path(project_dir, "01_file_inventory")
+qc_dir <- file.path(project_dir, "03_quality_control")
+logs_dir <- file.path(project_dir, "logs")
+
+external_drive <- "/Volumes/LabData"
+
+stopifnot(dir.exists(external_drive))
+
+external_work_dir <- file.path(
+  external_drive,
+  "mytilus_methylation_analysis"
+)
+
+external_objects_dir <- file.path(
+  external_work_dir,
+  "02_methylkit_objects"
+)
+
+raw_db_dir <- file.path(
+  external_objects_dir,
+  "raw_cov1"
+)
+
+dir.create(
+  raw_db_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+stopifnot(dir.exists(raw_db_dir))
+
+raw_object_file <- file.path(
+  raw_db_dir,
+  "methyl_raw_cov1.rds"
+)
+
+```
+
+# Package Load
+```{r}
+
+library(methylKit)
+
+```
+
+# Data Load
+```{r}
+
+metadata <- read.csv(
+  file.path(metadata_dir, "metadata_analysis.csv"),
+  stringsAsFactors = FALSE
+)
+
+head(metadata)
+
+dim(metadata)
+```
+
+# Input Validation
+```{r}
+
+stopifnot(
+  nrow(metadata) == 24,
+  !anyNA(metadata$sample_id),
+  !anyNA(metadata$sample_code),
+  !anyNA(metadata$treatment),
+  !anyNA(metadata$path_cov_raw),
+  !anyDuplicated(metadata$sample_id),
+  !anyDuplicated(metadata$sample_code),
+  !anyDuplicated(metadata$path_cov_raw),
+  all(file.exists(metadata$path_cov_raw)),
+  all(metadata$treatment %in% c(0, 1))
+)
+
+file_list <- as.list(metadata$path_cov_raw)
+
+sample_ids <- as.list(metadata$sample_code)
+
+treatment_vector <- as.integer(metadata$treatment)
+
+# Review treatment assignment
+table(metadata$pah_group, metadata$treatment)
+
+# Review site representation
+table(metadata$site_name, metadata$pah_group)
+
+# Review the import manifest
+import_manifest <- data.frame(
+  sample_id = metadata$sample_id,
+  sample_code = metadata$sample_code,
+  site_name = metadata$site_name,
+  pah_group = metadata$pah_group,
+  treatment = treatment_vector,
+  input_file = metadata$path_cov_raw,
+  input_size_gib =
+    file.info(metadata$path_cov_raw)$size / 1024^3
+)
+
+print(import_manifest)
+
+sum(import_manifest$input_size_gib)
+
+```
+
+# Treatment Verification
+```{r}
+
+stopifnot(
+  all(treatment_vector ==
+        ifelse(metadata$pah_group == "High", 1L, 0L))
+)
+
+```
+
+
+# Analysis Parameters
+```{r}
+
+minimum_coverage <- 1
+
+reference_assembly <- "Mytilus_trossulus"
+
+methylation_context <- "CpG"
+
+input_pipeline <- "bismarkCoverage"
+
+database_type <- "tabix"
+
+number_of_samples <- length(file_list)
+
+```
+
+# Full Import
+```{r}
+
+# Prevent accidental overwriting or repeated imports
+if (length(list.files(raw_db_dir, all.files = TRUE,
+                      no.. = TRUE)) > 0) {
+  stop(
+    "Import directory is not empty. ",
+    "Check existing databases before reimporting."
+  )
+}
+
+import_start <- Sys.time()
+
+import_time <- system.time({
+
+  methyl_raw <- methRead(
+    location = file_list,
+    sample.id = sample_ids,
+    assembly = reference_assembly,
+    treatment = treatment_vector,
+    context = methylation_context,
+    pipeline = input_pipeline,
+    mincov = minimum_coverage,
+    dbtype = database_type,
+    dbdir = raw_db_dir
+  )
+
+})
+
+import_end <- Sys.time()
+
+print(import_time)
+
+```
+
+# Validate Imported Object
+```{r}
+
+# Confirm object class
+class(methyl_raw)
+
+# Confirm sample count
+length(methyl_raw)
+
+# Confirm sample identifiers
+getSampleID(methyl_raw)
+
+# Confirm treatments
+getTreatment(methyl_raw)
+
+# Confirm structure
+stopifnot(
+  inherits(methyl_raw, "methylRawListDB"),
+  length(methyl_raw) == 24,
+  identical(
+    as.character(unlist(getSampleID(methyl_raw))),
+    as.character(metadata$sample_code)
+  ),
+  identical(
+    as.integer(getTreatment(methyl_raw)),
+    treatment_vector
+  )
+)
+
+```
+
+# Import Summary
+```{r}
+
+database_files <- list.files(
+  raw_db_dir,
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+database_size_gib <-
+  sum(file.info(database_files)$size, na.rm = TRUE) /
+  1024^3
+
+import_summary <- data.frame(
+  number_of_samples = length(methyl_raw),
+
+  input_size_gib =
+    sum(import_manifest$input_size_gib),
+
+  output_size_gib = database_size_gib,
+
+  elapsed_seconds =
+    unname(import_time["elapsed"]),
+
+  elapsed_minutes =
+    unname(import_time["elapsed"]) / 60,
+
+  minimum_coverage = minimum_coverage,
+
+  object_class = class(methyl_raw)[1],
+
+  methylkit_version =
+    as.character(packageVersion("methylKit")),
+
+  import_start = as.character(import_start),
+
+  import_end = as.character(import_end)
+)
+
+print(import_summary)
+
+```
+
+# Export
+```{r}
+
+# Save the complete methylKit object
+saveRDS(
+  methyl_raw,
+  raw_object_file
+)
+
+# Export import performance
+write.csv(
+  import_summary,
+  file.path(qc_dir, "full_import_summary.csv"),
+  row.names = FALSE
+)
+
+# Export the exact import manifest
+write.csv(
+  import_manifest,
+  file.path(inventory_dir, "methylkit_import_manifest.csv"),
+  row.names = FALSE
+)
+
+# Export session information
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "full_import_session.txt")
+)
+
+```
+
+# Verify Saved Object Access
+```{r}
+
+methyl_raw_reloaded <- readRDS(raw_object_file)
+
+stopifnot(
+  inherits(methyl_raw_reloaded, "methylRawListDB"),
+  length(methyl_raw_reloaded) == 24,
+  identical(
+    getSampleID(methyl_raw_reloaded),
+    getSampleID(methyl_raw)
+  )
+)
+
+# Verify the underlying databases are accessible
+db_paths <- unlist(
+  lapply(methyl_raw_reloaded, getDBPath)
+)
+
+stopifnot(
+  length(db_paths) == 24,
+  all(file.exists(db_paths))
+)
+
+print(db_paths)
+
+
+```
+

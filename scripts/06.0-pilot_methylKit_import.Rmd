@@ -1,0 +1,232 @@
+---
+title: "06.0-pilot_methylKit_import"
+output: html_document
+---
+
+# Directory Assignments
+```{r}
+
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+
+while (!file.exists(
+  file.path(project_dir, "00_metadata", "metadata.csv")
+)) {
+  parent <- dirname(project_dir)
+
+  if (identical(parent, project_dir)) {
+    stop("Project root not found")
+  }
+
+  project_dir <- parent
+}
+
+metadata_dir <- file.path(project_dir, "00_metadata")
+qc_dir <- file.path(project_dir, "03_quality_control")
+logs_dir <- file.path(project_dir, "logs")
+
+external_drive <- "/Volumes/LabData"
+
+stopifnot(dir.exists(external_drive))
+
+external_work_dir <- file.path(
+  external_drive,
+  "mytilus_methylation_analysis"
+)
+
+external_objects_dir <- file.path(
+  external_work_dir,
+  "02_methylkit_objects"
+)
+
+pilot_dir <- file.path(
+  external_objects_dir,
+  "pilot_import"
+)
+
+dir.create(
+  pilot_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+stopifnot(dir.exists(pilot_dir))
+
+```
+
+# Package Load
+```{r}
+
+library(methylKit)
+
+```
+
+# Data Load
+```{r}
+
+metadata <- read.csv(
+  file.path(metadata_dir, "metadata_analysis.csv"),
+  stringsAsFactors = FALSE
+)
+
+# Select the first Elliott Bay sample
+pilot_metadata <- subset(
+  metadata,
+  sample_code == "EB60"
+)
+
+stopifnot(nrow(pilot_metadata) == 1)
+
+pilot_file <- pilot_metadata$path_cov_raw
+
+stopifnot(file.exists(pilot_file))
+
+print(pilot_metadata)
+
+```
+
+# Input Validation
+```{r}
+
+con <- gzfile(pilot_file, open = "rt")
+
+pilot_preview <- read.delim(
+  con,
+  header = FALSE,
+  nrows = 10
+)
+
+close(con)
+
+stopifnot(ncol(pilot_preview) == 6)
+
+colnames(pilot_preview) <- c(
+  "chr",
+  "start",
+  "end",
+  "methylation_pct",
+  "numCs",
+  "numTs"
+)
+
+pilot_preview$coverage <-
+  pilot_preview$numCs + pilot_preview$numTs
+
+pilot_preview
+```
+
+# Percentage Validation
+```{r}
+
+stopifnot(all(pilot_preview$coverage > 0))
+
+pilot_preview$calculated_pct <-
+  100 * pilot_preview$numCs / pilot_preview$coverage
+
+pilot_preview$percentage_difference <-
+  pilot_preview$methylation_pct -
+  pilot_preview$calculated_pct
+
+pilot_preview
+```
+
+# Analysis Parameters
+```{r}
+
+minimum_coverage <- 1
+
+reference_assembly <- "Mytilus_trossulus"
+
+methylation_context <- "CpG"
+
+input_pipeline <- "bismarkCoverage"
+
+database_type <- "tabix"
+```
+
+# Pilot Import
+```{r}
+
+# Record compressed input file size
+input_size_gib <- file.info(pilot_file)$size / 1024^3
+
+print(input_size_gib)
+
+# Record processing time
+pilot_time <- system.time({
+
+  methyl_pilot <- methRead(
+    location = pilot_file,
+    sample.id = pilot_metadata$sample_code,
+    assembly = reference_assembly,
+    context = methylation_context,
+    pipeline = input_pipeline,
+    mincov = minimum_coverage,
+    dbtype = database_type,
+    dbdir = pilot_dir
+  )
+
+})
+
+print(pilot_time)
+
+```
+
+# Validate Imported Object
+```{r}
+
+class(methyl_pilot)
+
+getSampleID(methyl_pilot)
+
+show(methyl_pilot)
+```
+
+# Computational Summary
+```{r}
+
+pilot_files <- list.files(
+  pilot_dir,
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+pilot_output_size_gib <-
+  sum(file.info(pilot_files)$size, na.rm = TRUE) /
+  1024^3
+
+pilot_summary <- data.frame(
+  sample_code = pilot_metadata$sample_code,
+  input_size_gib = input_size_gib,
+  output_size_gib = pilot_output_size_gib,
+  elapsed_seconds = unname(pilot_time["elapsed"]),
+  elapsed_minutes = unname(pilot_time["elapsed"]) / 60,
+  minimum_coverage = minimum_coverage,
+  object_class = class(methyl_pilot)[1],
+  methylkit_version = as.character(
+    packageVersion("methylKit")
+  )
+)
+
+print(pilot_summary)
+```
+
+# Export
+```{r}
+
+saveRDS(
+  methyl_pilot,
+  file.path(pilot_dir, "methyl_pilot.rds")
+)
+
+write.csv(
+  pilot_summary,
+  file.path(qc_dir, "pilot_import_summary.csv"),
+  row.names = FALSE
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(logs_dir, "pilot_import_session.txt")
+)
+```
+

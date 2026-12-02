@@ -1,0 +1,89 @@
+---
+title: "00-Metadata validation"
+output: html_document
+---
+
+## 1. Directory assignments
+
+```{r}
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+  parent <- dirname(project_dir)
+  if (identical(parent, project_dir)) stop("Project root not found")
+  project_dir <- parent
+}
+metadata_dir <- file.path(project_dir, "00_metadata")
+inventory_dir <- file.path(project_dir, "01_file_inventory")
+qc_dir <- file.path(project_dir, "03_quality_control")
+logs_dir <- file.path(project_dir, "logs")
+figures_dir <- file.path(project_dir, "09_figures")
+for (d in c(inventory_dir, qc_dir, logs_dir, figures_dir))
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+metadata_file <- file.path(metadata_dir, "metadata.csv")
+```
+
+## 2. Packages
+
+```{r}
+library(stats)
+library(utils)
+```
+
+## 3. Data loading
+
+```{r}
+metadata <- read.csv(metadata_file, stringsAsFactors = FALSE, na.strings = c("", "NA"))
+```
+
+## 4. Validate study design
+
+The master metadata is read-only. Existing identifiers are preserved. Missing technical fields are documented rather than imputed.
+
+```{r}
+required <- c("sample_id", "sample_number", "sample_code", "site_name",
+              "replicate_within_site", "pah_group", "pah_rank", "treatment",
+              "sum_16_pah", "log10_sum_16_pah", "assembly", "context", "tissue",
+              "p450", "sod", "shell", "condition_index")
+stopifnot(all(required %in% names(metadata)), nrow(metadata) == 24L)
+stopifnot(!anyNA(metadata[required]))
+stopifnot(!anyDuplicated(metadata$sample_id), !anyDuplicated(metadata$sample_code),
+          !anyDuplicated(metadata$sample_number))
+stopifnot(all(grepl("^[A-Z]{2}[0-9]{2}$", metadata$sample_code)),
+          all(as.integer(substr(metadata$sample_code, 3, 3)) == metadata$pah_rank),
+          all(as.integer(substr(metadata$sample_code, 4, 4)) == metadata$replicate_within_site - 1L))
+stopifnot(length(unique(metadata$site_name)) == 6L,
+          all(table(metadata$site_name) == 4L),
+          all(metadata$treatment %in% c(0, 1)),
+          all(table(metadata$treatment) == 12L),
+          all(tolower(metadata$pah_group) %in% c("high", "low")),
+          all(metadata$treatment == as.integer(tolower(metadata$pah_group) == "high")),
+          all(metadata$sum_16_pah > 0),
+          all(abs(log10(metadata$sum_16_pah) - metadata$log10_sum_16_pah) < 1e-5))
+for (s in split(metadata, metadata$site_name)) {
+  stopifnot(setequal(s$replicate_within_site, 1:4),
+            length(unique(s$treatment)) == 1L,
+            length(unique(s$pah_rank)) == 1L,
+            length(unique(s$sum_16_pah)) == 1L)
+}
+print(table(metadata$site_name, metadata$pah_group))
+print(table(metadata$treatment))
+missingness <- data.frame(variable = names(metadata), missing = colSums(is.na(metadata)), row.names = NULL)
+print(missingness)
+print(summary(metadata[c("p450", "sod", "shell", "condition_index")]))
+```
+
+## 5. Export
+
+```{r}
+write.csv(metadata, file.path(metadata_dir, "metadata_validated.csv"), row.names = FALSE)
+write.csv(missingness, file.path(qc_dir, "metadata_missingness.csv"), row.names = FALSE)
+writeLines(capture.output(sessionInfo()), file.path(logs_dir, "metadata_session.txt"))
+```
+
+
+## Reproducibility
+
+```{r}
+sessionInfo()
+```
+

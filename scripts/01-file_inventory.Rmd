@@ -1,0 +1,111 @@
+---
+title: "Bismark file inventory"
+output: html_document
+---
+
+## 1. Directory assignments
+
+```{r}
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+  parent <- dirname(project_dir)
+  if (identical(parent, project_dir)) stop("Project root not found")
+  project_dir <- parent
+}
+metadata_dir <- file.path(project_dir, "00_metadata")
+inventory_dir <- file.path(project_dir, "01_file_inventory")
+qc_dir <- file.path(project_dir, "03_quality_control")
+logs_dir <- file.path(project_dir, "logs")
+figures_dir <- file.path(project_dir, "09_figures")
+for (d in c(inventory_dir, qc_dir, logs_dir, figures_dir))
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+external_drive <- "/Volumes/LabData"
+stopifnot(dir.exists(external_drive))
+external_work_dir <- file.path(external_drive, "mytilus_methylation_analysis")
+for (d in c("02_methylkit_objects", "04_filtered_data", "temp")) {
+  dir.create(file.path(external_work_dir, d), recursive = TRUE, showWarnings = FALSE)
+  stopifnot(dir.exists(file.path(external_work_dir, d)))
+}
+# EDIT: use the parent folder containing methylation_extraction and deduplicated.
+source_dir <- "/Volumes/LabData/Gannet_Backup/wdfw_mussel_methylation/output"
+stopifnot(dir.exists(source_dir))
+```
+
+## 2. Packages
+
+```{r}
+library(utils)
+library(stats)
+```
+
+## 3. Data loading
+
+```{r}
+metadata <- read.csv(file.path(metadata_dir, "metadata_validated.csv"), stringsAsFactors = FALSE)
+paths <- list.files(source_dir, recursive = TRUE, full.names = TRUE)
+paths <- paths[!file.info(paths)$isdir]
+```
+
+## 4. Identify and match source files
+
+Only exact suffixes are used. Ambiguous matches are never resolved silently. The coverage file is the standard one-based file, not zero.cov.
+
+```{r}
+patterns <- c(cov_raw = "\\.deduplicated\\.bismark\\.cov\\.gz$",
+              cov5 = "\\.min5x\\.bismark\\.cov\\.gz$",
+              cov10 = "\\.min10x\\.bismark\\.cov\\.gz$",
+              cpg_report = "\\.CpG_report\\.txt\\.gz$",
+              filter5 = "\\.min5x\\.filter_summary\\.txt$",
+              dedup_report = "\\.deduplication_report\\.txt$",
+              splitting_report = "_splitting_report\\.txt$",
+              mbias = "\\.M-bias\\.txt$",
+              context_summary = "\\.cytosine_context_summary\\.txt$",
+              alignment_report = "_bismark_bt2_PE_report\\.txt$")
+inventory <- do.call(rbind, lapply(names(patterns), function(kind) {
+  f <- paths[grepl(patterns[[kind]], basename(paths))]
+  if (!length(f)) return(NULL)
+  data.frame(type = kind, file_path = f, file_name = basename(f),
+             size_bytes = file.info(f)$size, stringsAsFactors = FALSE)
+}))
+stopifnot(!is.null(inventory))
+inventory$sample_id <- sub("\\..*$", "", inventory$file_name)
+inventory$sample_code <- metadata$sample_code[match(inventory$sample_id, metadata$sample_id)]
+write.csv(inventory, file.path(inventory_dir, "bismark_file_inventory.csv"), row.names = FALSE)
+print(with(inventory, table(type, matched = !is.na(sample_code))))
+matched <- inventory[!is.na(inventory$sample_code), ]
+counts <- table(factor(matched$sample_id, levels = metadata$sample_id),
+                factor(matched$type, levels = names(patterns)))
+print(counts)
+write.csv(as.data.frame.matrix(counts), file.path(inventory_dir, "sample_file_counts.csv"))
+print(aggregate(size_bytes ~ type, inventory, sum))
+stopifnot(all(counts[, "cov_raw"] == 1L))
+if (any(counts > 1L)) warning("Multiple optional files found; inspect inventory before using them")
+for (kind in names(patterns)) {
+  metadata[[paste0("path_", kind)]] <- vapply(metadata$sample_id, function(id) {
+    f <- matched$file_path[matched$sample_id == id & matched$type == kind]
+    if (length(f) == 1L) f else NA_character_
+  }, character(1))
+}
+metadata$coverage_file_cov5 <- metadata$path_cov5
+metadata$coverage_file_cov10 <- metadata$path_cov10
+write.csv(metadata, file.path(metadata_dir, "metadata_analysis.csv"), row.names = FALSE)
+```
+
+## 5. Inspect coverage format
+
+```{r}
+con <- gzfile(metadata$path_cov_raw[1], "rt")
+preview <- readLines(con, n = 5)
+close(con)
+print(preview)
+stopifnot(length(preview) == 5L, all(lengths(strsplit(preview, "\t")) == 6L))
+writeLines(capture.output(sessionInfo()), file.path(logs_dir, "inventory_session.txt"))
+```
+
+
+## Reproducibility
+
+```{r}
+sessionInfo()
+```
+

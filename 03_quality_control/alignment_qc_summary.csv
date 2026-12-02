@@ -1,0 +1,5 @@
+"metric","n","min","mean","max"
+"mapping_efficiency_pct",24,45.7,47.1166666666667,48
+"alignment_cpg_methylation_pct",24,10.3,11.2708333333333,12.4
+"alignment_chg_methylation_pct",24,0.7,0.720833333333333,0.8
+"alignment_chh_methylation_pct",24,0.8,0.870833333333333,1

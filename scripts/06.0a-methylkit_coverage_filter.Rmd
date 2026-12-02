@@ -1,0 +1,186 @@
+---
+title: "06.2 — Methylation coverage characterization"
+output: html_document
+---
+
+This document characterizes the original deduplicated coverage files before selecting filters. It does not modify them or create filtered databases. Counts are observed cytosine positions, not necessarily merged CpG dyads or shared loci. Confirm CpG-only extraction before biological interpretation.
+
+## 1. Directory assignments
+
+```{r directories}
+project_dir <- normalizePath(getwd(), mustWork = TRUE)
+while (!file.exists(file.path(project_dir, "00_metadata", "metadata.csv"))) {
+  parent <- dirname(project_dir)
+  if (identical(parent, project_dir)) stop("Project root not found")
+  project_dir <- parent
+}
+metadata_dir <- file.path(project_dir, "00_metadata")
+qc_dir <- file.path(project_dir, "03_quality_control")
+figures_dir <- file.path(project_dir, "09_figures", "coverage_qc")
+tables_dir <- file.path(project_dir, "10_tables", "coverage_qc")
+logs_dir <- file.path(project_dir, "logs")
+raw_db_dir <- "/Volumes/LabData/mytilus_methylation_analysis/02_methylkit_objects/raw_cov1"
+raw_object_file <- file.path(raw_db_dir, "methyl_raw_cov1.rds")
+for (d in c(qc_dir, figures_dir, tables_dir, logs_dir))
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+```
+
+## 2. Packages
+
+```{r packages}
+library(methylKit)
+library(data.table)
+library(ggplot2)
+```
+
+## 3. Data loading
+
+```{r data}
+metadata <- read.csv(file.path(metadata_dir, "metadata_analysis.csv"), stringsAsFactors = FALSE)
+methyl_raw <- readRDS(raw_object_file)
+```
+
+## 4. Validate inputs
+
+```{r validation}
+stopifnot(nrow(metadata) == 24, !anyNA(metadata$sample_code),
+          !anyDuplicated(metadata$sample_code), !anyNA(metadata$path_cov_raw),
+          all(file.exists(metadata$path_cov_raw)),
+          inherits(methyl_raw, "methylRawListDB"), length(methyl_raw) == 24,
+          identical(as.character(unlist(getSampleID(methyl_raw))), as.character(metadata$sample_code)),
+          identical(as.integer(getTreatment(methyl_raw)), as.integer(metadata$treatment)))
+db_paths <- unlist(lapply(methyl_raw, getDBPath))
+stopifnot(length(db_paths) == 24, all(file.exists(db_paths)))
+print(table(metadata$site_name, metadata$pah_group))
+```
+
+## 5. Analysis parameters
+
+```{r parameters}
+thresholds <- c(1, 3, 5, 10, 15, 20)
+chunk_lines <- 250000L
+plot_max_depth <- 50L
+```
+
+## 6. Coverage characterization
+
+Read the source gzip files sequentially in bounded chunks. Aggregate exact depth frequencies and methylated counts without loading entire genomes. This measures source records, not a direct count of imported database rows. No strand merging or upper-tail filtering is performed.
+
+```{r scan, cache=FALSE}
+scan_coverage <- function(path, chunk_lines) {
+  con <- gzfile(path, "rt")
+  on.exit(close(con), add = TRUE)
+  agg <- NULL
+  repeat {
+    lines <- readLines(con, n = chunk_lines, warn = FALSE)
+    if (!length(lines)) break
+    x <- fread(text = paste(lines, collapse = "\n"), sep = "\t",
+               header = FALSE, select = c(5L, 6L), nThread = 1L,
+               colClasses = list(numeric = c(5L, 6L)), showProgress = FALSE)
+    stopifnot(nrow(x) == length(lines), ncol(x) == 2L)
+    setnames(x, c("C", "T"))
+    stopifnot(all(is.finite(x$C)), all(is.finite(x$T)),
+              all(x$C >= 0), all(x$T >= 0),
+              all(x$C == floor(x$C)), all(x$T == floor(x$T)))
+    x[, depth := C + T]
+    stopifnot(all(x$depth > 0))
+    a <- x[, .(n = as.double(.N), methylated = sum(C),
+                sum_fraction = sum(C / depth)), by = depth]
+    agg <- rbindlist(list(agg, a))[, .(n = sum(n),
+           methylated = sum(methylated), sum_fraction = sum(sum_fraction)), by = depth]
+  }
+  if (is.null(agg)) stop("Empty file: ", path)
+  setorder(agg, depth)
+  agg
+}
+
+coverage_hist <- rbindlist(lapply(seq_len(nrow(metadata)), function(i) {
+  message("Scanning ", metadata$sample_code[i], " (", i, "/24)")
+  a <- scan_coverage(metadata$path_cov_raw[i], chunk_lines)
+  a[, sample_code := metadata$sample_code[i]]
+  a
+}))
+coverage_hist <- merge(coverage_hist,
+  as.data.table(metadata[, c("sample_code", "site_name", "pah_group")]),
+  by = "sample_code", sort = FALSE)
+```
+
+## 7. Quantitative summaries
+
+Quantiles use the empirical inverse CDF (R quantile type 1). Weighted methylation is total methylated reads divided by total reads; unweighted methylation is the mean of locus proportions. Site/group summaries average individual estimates, not pooled reads.
+
+```{r summaries}
+coverage_summary <- coverage_hist[, {
+  o <- order(depth); d <- depth[o]; f <- n[o]
+  q <- function(p) d[which(cumsum(f) >= p * sum(f))[1]]
+  .(observed_positions = sum(n), total_observations = sum(depth*n),
+    mean_coverage = sum(depth*n)/sum(n), min_coverage = min(depth),
+    q25 = q(.25), median_coverage = q(.5), q75 = q(.75),
+    q95 = q(.95), q99 = q(.99), q999 = q(.999), max_coverage = max(depth),
+    weighted_methylation_pct = 100*sum(methylated)/sum(depth*n),
+    unweighted_methylation_pct = 100*sum(sum_fraction)/sum(n))
+}, by = .(sample_code, site_name, pah_group)]
+
+retention <- rbindlist(lapply(thresholds, function(k) {
+  coverage_hist[, {
+    keep <- depth >= k
+    nr <- sum(n[keep]); reads <- sum(depth[keep]*n[keep])
+    .(minimum_coverage = k, observed_positions = sum(n), retained = nr,
+      removed = sum(n)-nr, retained_pct = 100*nr/sum(n),
+      weighted_methylation_pct = if (reads > 0) 100*sum(methylated[keep])/reads else NA_real_,
+      unweighted_methylation_pct = if (nr > 0) 100*sum(sum_fraction[keep])/nr else NA_real_)
+  }, by = .(sample_code, site_name, pah_group)]
+}))
+site_retention <- retention[, .(n_individuals = .N,
+  mean_retained_pct = mean(retained_pct), sd_retained_pct = sd(retained_pct),
+  mean_retained_positions = mean(retained)), by = .(site_name, pah_group, minimum_coverage)]
+group_retention <- site_retention[, .(n_sites = .N,
+  mean_site_retained_pct = mean(mean_retained_pct),
+  sd_site_retained_pct = sd(mean_retained_pct)), by = .(pah_group, minimum_coverage)]
+print(coverage_summary)
+print(group_retention)
+```
+
+## 8. Visualization
+
+```{r plots, fig.width=12, fig.height=8}
+plot_hist <- coverage_hist[, .(n = sum(n)), by = .(sample_code, site_name, pah_group, depth_bin = pmin(depth, plot_max_depth))]
+plot_hist[, pct := 100*n/sum(n), by = sample_code]
+p1 <- ggplot(plot_hist, aes(depth_bin, pct, fill = pah_group)) + geom_col() +
+  facet_wrap(~sample_code, ncol=6) + theme_bw() +
+  labs(x="Coverage (50 includes all higher depths)", y="Observed positions (%)", fill="PAH group")
+p2 <- ggplot(retention, aes(minimum_coverage, retained_pct, group=sample_code, colour=pah_group)) +
+  geom_line() + geom_point() + facet_wrap(~site_name) + theme_bw() +
+  scale_x_continuous(breaks=thresholds) + labs(x="Minimum coverage", y="Positions retained (%)", colour="PAH group")
+p3 <- ggplot(retention, aes(factor(minimum_coverage), factor(sample_code, levels=rev(metadata$sample_code)), fill=retained_pct)) +
+  geom_tile() + scale_fill_viridis_c(limits=c(0,100)) + theme_bw() + labs(x="Minimum coverage", y="Sample", fill="Retained (%)")
+p4 <- ggplot(coverage_summary, aes(weighted_methylation_pct, unweighted_methylation_pct, colour=pah_group)) +
+  geom_abline(slope=1, intercept=0, linetype=2) + geom_point(size=3) + theme_bw() +
+  labs(x="Read-weighted methylation (%)", y="Locus-weighted methylation (%)", colour="PAH group")
+p5 <- ggplot(retention, aes(minimum_coverage, weighted_methylation_pct, group=sample_code, colour=pah_group)) +
+  geom_line() + geom_point() + facet_wrap(~site_name) + theme_bw() +
+  labs(x="Minimum coverage", y="Read-weighted methylation (%)", colour="PAH group")
+p6 <- ggplot(coverage_summary, aes(sample_code, mean_coverage, colour=pah_group)) +
+  geom_point(size=3) + geom_point(aes(y=median_coverage), shape=17, size=3) + theme_bw() +
+  theme(axis.text.x=element_text(angle=90, hjust=1)) +
+  labs(x="Sample", y="Coverage (circle: mean; triangle: median)", colour="PAH group")
+plots <- list(coverage_histograms=p1, retention_curves=p2, retention_heatmap=p3,
+              weighted_unweighted=p4, methylation_by_threshold=p5, mean_median_coverage=p6)
+for (p in plots) print(p)
+```
+
+## 9. Export
+
+```{r export}
+fwrite(coverage_hist, file.path(qc_dir, "coverage_depth_frequencies.csv"))
+fwrite(coverage_summary, file.path(tables_dir, "coverage_summary.csv"))
+fwrite(retention, file.path(tables_dir, "coverage_retention_by_sample.csv"))
+fwrite(site_retention, file.path(tables_dir, "coverage_retention_by_site.csv"))
+fwrite(group_retention, file.path(tables_dir, "coverage_retention_by_group.csv"))
+for (nm in names(plots)) ggsave(file.path(figures_dir, paste0(nm, ".png")), plots[[nm]], width=12, height=8, dpi=300)
+writeLines(capture.output(sessionInfo()), file.path(logs_dir, "coverage_qc_session.txt"))
+```
+
+## 10. Decision checkpoint
+
+Review sample retention, coverage tails, and methylation shifts before filtering. The baseline is 5x; 10x is a sensitivity branch. Neither upper filtering nor normalization is applied here. Counts across samples are not counts of shared genomic positions. Preserve the raw databases and existing prefiltered files. In the next document, create the selected filtered databases and assess shared-locus representation before differential testing.
