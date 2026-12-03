@@ -34,6 +34,7 @@ raw_db_dir <- file.path(analysis_dir,"02_methylkit_objects","raw_cov1")
 raw_object_file <- file.path(raw_db_dir,"methyl_raw_cov1.rds")
 raw_file <- raw_object_file
 filtered_root <- file.path(run_dir,"04_filtered_data_verified")
+stopifnot(startsWith(normalizePath(tempdir(), mustWork=TRUE), paste0(normalizePath(external_drive, mustWork=TRUE), "/")))
 cat("Analytical outputs:",run_dir,"\nR temporary directory:",tempdir(),"\n")
 ```
 
@@ -58,6 +59,7 @@ stopifnot(nrow(metadata)==24L, !anyNA(metadata$sample_code), !anyDuplicated(meta
           all(table(metadata$treatment)==12L))
 stopifnot(all(tapply(metadata$treatment, metadata$site_name, function(x) length(unique(x)))==1L))
 source(file.path(project_dir,"scripts","phase2_verified_helpers.R"))
+stopifnot(is.function(fingerprints_match), is.function(source_fingerprint))
 
 # --------------------------------------------------
 # Validate coverage characterization checkpoint
@@ -114,7 +116,7 @@ stopifnot(
   all(h$n > 0 & h$n == floor(h$n)),
   all(is.finite(h$methylated)),
   all(h$methylated >= 0 &
-        h$methylated <= h$depth * h$n),
+        h$methylated <= as.numeric(h$depth) * as.numeric(h$n)),
   all(is.finite(h$sum_fraction)),
   all(h$sum_fraction >= 0 &
         h$sum_fraction <= h$n + 1e-8)
@@ -128,30 +130,88 @@ message("PASS: 06.02 coverage checkpoint validated.")
 ## 4. Parameters and checkpoint validation
 
 ```{r validate}
-policy <- "no_upper_cap"
-thresholds <- c(3L,5L,10L)
-manifest <- fread(file.path(tables_dir,paste0("filtered_manifest_",policy,".csv")))
-stopifnot(nrow(manifest)==72L,!anyDuplicated(manifest$database_path))
-united_files <- setNames(file.path(filtered_root,paste0("cov",thresholds),policy,"united_screen","methyl_united_screen.rds"),thresholds)
-paths <- character(); results <- lapply(thresholds,function(k) {
-  p <- united_files[as.character(k)]; uc <- readRDS(p)
-  fc <- readRDS(unique(manifest[minimum_coverage==k,object_file]))
+scenarios <- data.table(minimum_coverage=c(3L,5L,10L,5L),
+                        policy=c(rep("no_upper_cap",3),"max100"),
+                        scenario=c("3x uncapped","5x uncapped","10x uncapped","5-100x"))
+raw_obj <- readRDS(raw_file)
+raw_fp <- fingerprint(check_raw(raw_obj,dirname(raw_file)))
+rm(raw_obj)
+paths <- character()
+united_files <- character()
+results <- lapply(seq_len(nrow(scenarios)), function(i) {
+  k <- scenarios$minimum_coverage[i]
+  policy <- scenarios$policy[i]
+  label <- scenarios$scenario[i]
+  upper_cap <- if(policy=="max100") 100L else NULL
+  manifest <- fread(file.path(tables_dir,paste0("filtered_manifest_",policy,".csv")))
+  z <- manifest[minimum_coverage==k]
+  stopifnot(nrow(z)==24L, setequal(z$sample_code,metadata$sample_code),
+            !anyDuplicated(z$sample_code), !anyDuplicated(z$database_path),
+            all(z$policy==policy), all(z$retained_records==z$expected_records),
+            length(unique(z$object_file))==1L)
+  p <- file.path(filtered_root,paste0("cov",k),policy,"united_screen","methyl_united_screen.rds")
+  uc <- readRDS(p)
+  fc <- readRDS(unique(z$object_file))
   fp <- check_raw(fc$object,file.path(filtered_root,paste0("cov",k),policy,"filtered"))
   path <- inside(getDBPath(uc$object),dirname(p)); check_index(path)
-  stopifnot(uc$minimum_coverage==k,uc$policy==policy,identical(fingerprint(path),uc$fingerprint),identical(fingerprint(fp),fc$fingerprint),identical(uc$input_fingerprint,fc$fingerprint))
+  stopifnot(fc$settings$minimum_coverage==k, fc$settings$policy==policy,
+            identical(fc$settings$upper_cap,upper_cap),
+            fingerprints_match(fc$source_fingerprint,raw_fp),
+            identical(fp,z[match(metadata$sample_code,sample_code),database_path]),
+            uc$minimum_coverage==k, uc$policy==policy,
+            fingerprints_match(fingerprint(path),uc$fingerprint),
+            fingerprints_match(fingerprint(fp),fc$fingerprint),
+            fingerprints_match(uc$input_fingerprint,fc$fingerprint),
+            inherits(uc$object,"methylBaseDB"),
+            identical(as.character(unlist(getSampleID(uc$object))),as.character(metadata$sample_code)),
+            identical(as.integer(getTreatment(uc$object)),as.integer(metadata$treatment)))
   paths <<- c(paths,path)
+  united_files <<- c(united_files,p)
   a <- readRDS(file.path(tables_dir,paste0("audit_cov",k,"_",policy,".rds")))
-  stopifnot(identical(a$united_checkpoint,p),identical(a$fingerprint,uc$fingerprint)); a$result
+  stopifnot(identical(unname(a$united_checkpoint),p),
+            fingerprints_match(a$fingerprint,uc$fingerprint),
+            identical(as.data.frame(a$rules),
+                      as.data.frame(CJ(min_per_group=c(1L,3L,6L,9L,12L),min_per_site=0:4))))
+  expected <- z[match(metadata$sample_code,sample_code),retained_records]
+  stopifnot(identical(as.character(a$result$sample$sample_code),as.character(metadata$sample_code)),
+            all(a$result$sample$positions<=expected))
+  lapply(a$result,function(tab) {
+    tab <- copy(tab)
+    tab[, `:=`(policy=policy, scenario=label)]
+    tab
+  })
 })
 stopifnot(!anyDuplicated(paths))
 combine <- function(nm) rbindlist(lapply(results,`[[`,nm))
 rule_summary <- combine("rules"); site_summary <- combine("site"); group_summary <- combine("group")
 site_number <- combine("sites"); sample_summary <- combine("sample"); pair_summary <- combine("pair")
-check <- rule_summary[order(minimum_coverage),.(nested_counts=all(diff(eligible_positions)<=0),all_equal=uniqueN(eligible_positions)==1L),by=.(min_per_group,min_per_site)]
+# Check depth nesting only within the uncapped family.
+check <- rule_summary[policy=="no_upper_cap"][order(minimum_coverage),
+  .(nested_counts=all(diff(eligible_positions)<=0),all_equal=uniqueN(eligible_positions)==1L),
+  by=.(min_per_group,min_per_site)]
 stopifnot(all(check$nested_counts))
-if(all(check$all_equal)) warning("All representation counts are equal; investigate before selecting a branch.")
-stopifnot(all(sample_summary[order(minimum_coverage),.(ok=all(diff(positions)<=0)),by=sample_code]$ok))
-print(check)
+if(all(check$all_equal)) warning("All uncapped representation counts are equal; investigate before selecting a branch.")
+stopifnot(all(sample_summary[policy=="no_upper_cap"][order(minimum_coverage),
+  .(ok=all(diff(positions)<=0)),by=sample_code]$ok))
+# Capped 5x must not exceed the uncapped 5x under the same rule.
+cap_check <- merge(
+  rule_summary[scenario=="5x uncapped",.(min_per_group,min_per_site,uncapped=eligible_positions)],
+  rule_summary[scenario=="5-100x",.(min_per_group,min_per_site,capped=eligible_positions)],
+  by=c("min_per_group","min_per_site"))
+stopifnot(nrow(cap_check)==25L,all(cap_check$capped<=cap_check$uncapped))
+cap_check[, positions_removed:=uncapped-capped]
+cap_check[, pct_removed:=ifelse(uncapped>0,100*positions_removed/uncapped,NA_real_)]
+sample_cap_check <- merge(sample_summary[scenario=="5x uncapped",.(sample_code,uncapped=positions)],
+                          sample_summary[scenario=="5-100x",.(sample_code,capped=positions)],by="sample_code")
+stopifnot(nrow(sample_cap_check)==24L,all(sample_cap_check$capped<=sample_cap_check$uncapped))
+print(check); print(cap_check)
+policy <- "four_scenarios"
+thresholds <- scenarios$minimum_coverage
+for(nm in c("rule_summary","site_summary","group_summary","site_number","sample_summary","pair_summary")) {
+  tab <- get(nm)
+  tab[,scenario:=factor(scenario,levels=scenarios$scenario)]
+  assign(nm,tab)
+}
 ```
 
 ## 8. Export and visualization
@@ -159,17 +219,17 @@ print(check)
 ```{r outputs}
 out <- list(shared_position_rules=rule_summary,site_representation=site_summary,
   exposure_representation=group_summary,sites_present=site_number,sample_representation=sample_summary,
-  pairwise_shared_positions=pair_summary,nesting_check=check)
+  pairwise_shared_positions=pair_summary,nesting_check=check,upper_cap_comparison=cap_check,sample_upper_cap_comparison=sample_cap_check)
 for(nm in names(out)) fwrite(out[[nm]],file.path(tables_dir,paste0(nm,"_",policy,".csv")))
-fwrite(data.table(minimum_coverage=thresholds,object_file=unname(united_files),database_path=paths),file.path(tables_dir,paste0("united_screen_manifest_",policy,".csv")))
+fwrite(cbind(scenarios,data.table(object_file=unname(united_files),database_path=paths)),file.path(tables_dir,paste0("united_screen_manifest_",policy,".csv")))
 p1 <- ggplot(rule_summary,aes(factor(min_per_group),factor(min_per_site),fill=log10(eligible_positions+1))) +
-  geom_tile() + facet_wrap(~minimum_coverage) + scale_fill_viridis_c() + theme_bw() +
+  geom_tile() + facet_wrap(~scenario) + scale_fill_viridis_c() + theme_bw() +
   labs(x="Minimum individuals per PAH group",y="Minimum individuals at every site",fill="log10(positions + 1)")
-p2 <- ggplot(site_summary,aes(factor(individuals_present),positions,fill=factor(minimum_coverage))) +
+p2 <- ggplot(site_summary,aes(factor(individuals_present),positions,fill=scenario)) +
   geom_col(position="dodge") + facet_wrap(~site_name,scales="free_y") + theme_bw() +
-  labs(x="Individuals represented at site",y="Positions in two-group universe",fill="Minimum depth")
+  labs(x="Individuals represented at site",y="Positions in two-group universe",fill="Scenario")
 p3 <- ggplot(pair_summary,aes(sample_a,sample_b,fill=log10(shared_positions+1))) + geom_tile() +
-  facet_wrap(~minimum_coverage) + scale_fill_viridis_c() + coord_equal() + theme_bw() +
+  facet_wrap(~scenario) + scale_fill_viridis_c() + coord_equal() + theme_bw() +
   labs(x=NULL,y=NULL,fill="log10(shared + 1)") + theme(axis.text.x=element_text(angle=90,hjust=1))
 print(p1);print(p2);print(p3)
 for(i in 1:3) ggsave(file.path(figures_dir,paste0(c("shared_position_rules","site_representation","pairwise_shared_positions")[i],"_",policy,".png")),list(p1,p2,p3)[[i]],width=14,height=8,dpi=300)
