@@ -64,7 +64,12 @@ scan_raw <- function(path, code, k, cap=NULL, chunk=100000L, reference=h, baseli
     actual[,sample_code:=code]
     return(list(hist=actual,summary=data.table(sample_code=code,source_records=sum(expected$n),raw_records=total,source_minus_raw=sum(expected$n)-total)))
   }
-  stopifnot(all(comparison$delta==0))
+  if (any(comparison$delta != 0)) {
+    message("Filtered depth-frequency discrepancy: ", code, " (minimum ", k,
+            ", maximum ", if (is.null(cap)) "uncapped" else cap, ")")
+    print(comparison[delta != 0])
+    stop("Filtered database differs from verified raw baseline: ", path, call.=FALSE)
+  }
   data.table(sample_code=code,retained_records=total,expected_records=sum(expected$n),min_observed_depth=min_depth,max_observed_depth=max_depth)
 }
 # Checkpoint fingerprints detect later replacement (size + modification time, not cryptographic identity).
