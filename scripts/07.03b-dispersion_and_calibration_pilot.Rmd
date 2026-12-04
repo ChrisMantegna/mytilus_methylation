@@ -1,0 +1,144 @@
+---
+title: "07.03b DSS-centered dispersion and calibration pilot"
+output: html_document
+---
+
+Fixed six-site model; no PAH inference. Read-only existing checkpoint.
+
+```{r setup}
+root <- normalizePath(getwd())
+while (!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {
+  if(dirname(root)==root) stop('Project root not found')
+  root <- dirname(root)
+}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+phase3 <- file.path(run_dir,'07_hierarchical_analysis')
+checkpoint_path <- file.path(phase3,'panel_checkpoint.rds')
+cp <- readRDS(checkpoint_path)
+# Compare columns, not data.table internal attributes. Preserve order and types.
+table_values_match <- function(a,b) {
+  identical(names(a),names(b)) && identical(dim(a),dim(b)) &&
+    all(vapply(names(a),function(nm) identical(a[[nm]],b[[nm]]),logical(1)))
+}
+stopifnot('database fingerprints differ'=fingerprints_match(cp$signature$input,fingerprint(paths)))
+stopifnot('metadata source differs'=fingerprints_match(cp$signature$metadata,source_fingerprint(file.path(metadata_dir,'metadata_analysis.csv'))))
+stopifnot('code fingerprint differs; reconcile explicitly, do not bypass'=fingerprints_match(cp$signature$code,source_fingerprint(cp$signature$code$path)))
+stopifnot('metadata values differ'=table_values_match(cp$metadata,metadata))
+stopifnot('scenario values differ'=table_values_match(cp$scenarios,scenarios))
+stopifnot(cp$signature$limit==20000L,cp$signature$seed==70102L,length(cp$scans)==4L)
+stopifnot(all(vapply(cp$scans,function(a) length(a$panels)==3L && all(vapply(a$panels,nrow,integer(1))==20000L),logical(1))))
+old_matrix_path <- file.path(phase3,'03_parameter_decision_support','parameter_decision_matrix.csv')
+old_matrix <- fread(old_matrix_path)
+stopifnot(nrow(old_matrix)==12L,!anyDuplicated(old_matrix$branch))
+for(i in seq_len(nrow(scenarios))) for(r in 2:4) {
+  b <- branch_name(scenarios$minimum_coverage[i],r,scenarios$policy[i]); a <- cp$scans[[i]]
+  stopifnot(identical(as.numeric(old_matrix[branch==b,eligible_loci]),as.numeric(a$totals[r-1L])))
+  x <- get_matrices(a$panels[[r-1L]])
+  stopifnot(all(is.na(x$d)==is.na(x$m)),all(x$d[!is.na(x$d)]>=scenarios$minimum_coverage[i]),all(x$m[!is.na(x$m)]>=0),all(x$m[!is.na(x$m)]<=x$d[!is.na(x$d)]))
+  if(scenarios$policy[i]=='max100') stopifnot(all(x$d[!is.na(x$d)]<=100))
+  stopifnot(all(vapply(site_indices,function(j) all(rowSums(!is.na(x$p[,j,drop=FALSE]))>=r),logical(1))))
+}
+primary <- which(scenarios$minimum_coverage==5 & scenarios$policy=='no_upper_cap')
+stopifnot(length(primary)==1L,cp$scans[[primary]]$totals[2]==1207640)
+panel <- cp$scans[[primary]]$panels[[2]]
+x <- get_matrices(panel)
+site <- factor(metadata$site_name)
+stopifnot(nlevels(site)==6L,all(table(site)==4L))
+source(file.path(root,'scripts','phase3_site_model_helpers.R'))
+source(file.path(root,'scripts','phase3_dss_calibration_helpers.R'))
+profile <- 'pilot' # change to 'pilot' after successful smoke test
+stopifnot(profile %in% c('smoke','pilot'))
+run_edgeR <- TRUE
+run_bootstrap <- TRUE
+needed <- c('DSS','bsseq',if(run_edgeR)c('edgeR','statmod'))
+missing <- needed[!vapply(needed,requireNamespace,logical(1),quietly=TRUE)]
+if(length(missing)) stop('Install missing Bioconductor dependencies: ',paste(missing,collapse=', '))
+seed <- 70302L
+nnull <- if(profile=='smoke') 5L else 200L
+nalt <- if(profile=='smoke') 3L else 20L
+nbatch <- if(profile=='smoke') 1L else 3L
+real_n <- if(profile=='smoke') 120L else 2000L
+B <- if(profile=='smoke') 9L else 199L
+out <- file.path(phase3,'04_site_contrasts','07.03b_model_refinement',paste0(profile,'_',format(Sys.time(),'%Y%m%d_%H%M%S')))
+stopifnot(dir.create(out,recursive=TRUE))
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+# Save installed DSS implementation for version-specific review.
+writeLines(capture.output(print(getFromNamespace('DMLfit.oneCG','DSS')),print(getFromNamespace('DMLtest.multiFactor.Contrast','DSS'))),file.path(out,'DSS_installed_method.txt'))
+saveRDS(list(profile=profile,seed=seed,nnull=nnull,nalt=nalt,nbatch=nbatch,real_n=real_n,B=B,checkpoint=source_fingerprint(checkpoint_path),versions=sapply(needed,function(z)as.character(packageVersion(z))),code_md5=tools::md5sum(file.path(root,'scripts',c('07.03b-dispersion_and_calibration_pilot.Rmd','phase3_dss_calibration_helpers.R','phase3_site_model_helpers.R')))),file.path(out,'manifest.rds'))
+message('PASS: verified existing production panels; ',out)
+```
+
+## Observed fitting and missingness guardrail
+
+```{r observed}
+set.seed(seed)
+ix <- sample(seq_len(nrow(panel)),real_n)
+# Ensure both incomplete and complete observations in smoke test.
+stopifnot(any(rowSums(is.na(x$d[ix,,drop=FALSE]))>0),any(rowSums(is.na(x$d[ix,,drop=FALSE]))==0))
+methods <- c('DSS_general',if(run_edgeR)'edgeR_QL_R4')
+obs <- rbindlist(c(lapply(methods,function(m)fit_batch(x$m[ix,,drop=FALSE],x$d[ix,,drop=FALSE],site,ix,m)),list(legacy_batch(x$m[ix,,drop=FALSE],x$d[ix,,drop=FALSE],site,ix))),fill=TRUE)
+obs[,representation:=ifelse(rowSums(is.na(x$d[id,,drop=FALSE]))==0,'R4','R3_mixed')]
+obs[,`:=`(chr=panel$chr[id],start=panel$start[id],end=panel$end[id],strand=panel$strand[id])]
+fwrite(obs,file.path(out,'observed_fits.csv'))
+obs_summary <- obs[,.(attempted=sum(status!='not_supported_missing'),unsupported=sum(status=='not_supported_missing'),valid=sum(is.finite(p)),failure=sum(!is.finite(p)&status!='not_supported_missing'),invariant=sum(status=='invariant_boundary')),by=.(model,representation)]
+fwrite(obs_summary,file.path(out,'observed_model_summary.csv'));print(obs_summary)
+# If the lead candidate fails as a batch, stop rather than run all simulations.
+stopifnot(any(is.finite(obs[model=='DSS_general' & representation=='R3_mixed' & status!='invariant_boundary',p])))
+```
+
+## Independent mixed-truth simulated datasets
+
+Each batch has null and alternative loci together, permitting across-locus learning and BH assessment. R4 and incomplete R3 are deliberately separate. Counts and missingness patterns are shared across models. No smoothing or normalization. Single-site effects use site 6, not PAH membership.
+
+```{r simulation}
+set.seed(seed+1L)
+for(b in seq_len(nbatch)) for(rep_kind in c('R4','R3_mixed')) {
+ sim <- make_sim(x$d,site,rep_kind,b,nnull,nalt)
+ z <- rbindlist(c(lapply(methods,function(m)fit_batch(sim$M,sim$N,site,sim$truth$id,m)),list(legacy_batch(sim$M,sim$N,site,sim$truth$id))),fill=TRUE)
+ z <- merge(z,sim$truth,by='id',sort=FALSE)
+ fwrite(z,file.path(out,sprintf('batch_%02d_%s.csv',b,rep_kind)))
+ message('Completed ',b,' ',rep_kind)
+}
+```
+
+## Calibration and BH false-discovery assessment
+
+```{r decision}
+results <- rbindlist(lapply(list.files(out,pattern='^batch_[0-9]+_.*[.]csv$',full.names=TRUE),fread),fill=TRUE)
+stopifnot(uniqueN(results[,.(batch,representation)])==2L*nbatch)
+valid <- results[status!='not_supported_missing']
+cal <- rbindlist(lapply(c(.05,.01,.001),function(a){
+ z <- valid[,.(attempted=.N,valid=sum(is.finite(p)),rejections=sum(p<=a,na.rm=TRUE),contrast_MAE=mean(abs(fitted_contrast_pp-true_contrast_pp),na.rm=TRUE),range_MAE=mean(abs(fitted_range_pp-effect_pp),na.rm=TRUE)),by=.(model,representation,center,rho,effect_pp,pattern)]
+ z[,`:=`(alpha=a,rejection_all=rejections/attempted,rejection_valid=ifelse(valid>0,rejections/valid,NA_real_),failure_fraction=1-valid/attempted)]
+ ci<-t(mapply(wilson,z$rejections,z$attempted));z[,`:=`(lower=ci[,1],upper=ci[,2])];z
+}))
+fwrite(cal[effect_pp==0],file.path(out,'null_calibration.csv'));fwrite(cal[effect_pp>0],file.path(out,'effect_recovery.csv'))
+# Failed tests remain in denominator with p=1 for BH, but failures separately reported.
+valid[,q_BH:=p.adjust(ifelse(is.finite(p),p,1),'BH'),by=.(model,batch,representation)]
+fdr <- rbindlist(lapply(c(.01,.05),function(a){z<-valid[,.(attempted=.N,failed=sum(!is.finite(p)),nulls=sum(effect_pp==0),alternatives=sum(effect_pp>0),discoveries=sum(q_BH<=a),false_discoveries=sum(q_BH<=a & effect_pp==0),true_discoveries=sum(q_BH<=a & effect_pp>0)),by=.(model,batch,representation)];z[,`:=`(alpha=a,FDP=false_discoveries/pmax(1,discoveries),power=true_discoveries/alternatives)];z}))
+fwrite(fdr,file.path(out,'mixed_dataset_FDP.csv'))
+fwrite(fdr[,.(batches=.N,mean_FDP=mean(FDP),max_FDP=max(FDP),mean_power=mean(power),total_failed=sum(failed)),by=.(model,representation,alpha)],file.path(out,'mixed_dataset_summary.csv'))
+summary <- cal[effect_pp==0,.(scenarios=.N,inflation_flags=sum(lower>alpha),worst_rejection=max(rejection_all),worst_failure=max(failure_fraction)),by=.(model,representation,alpha)]
+fwrite(summary,file.path(out,'model_decision_support.csv'));print(summary)
+# Plot stratum-wise null calibration; not a genome-wide tail validation.
+ggsave(file.path(out,'null_calibration.png'),ggplot(cal[effect_pp==0 & alpha==.05],aes(factor(center),rejection_all,colour=model))+geom_point(position=position_dodge(width=.5))+geom_hline(yintercept=.05,linetype=2)+facet_grid(representation~rho)+theme_bw(),width=12,height=7)
+```
+
+## Targeted beta-binomial bootstrap diagnostic
+
+```{r bootstrap}
+if(run_bootstrap) {
+ set.seed(seed+2L)
+ # Balanced selected synthetic cases, not genome-wide calibration.
+ sim <- make_sim(x$d,site,'R3_mixed',1L,1L,1L)
+ take <- sim$truth[center==.5 & effect_pp %in% c(0,55),id]
+ if(profile=='smoke') take <- head(take,2L)
+ boot <- rbindlist(lapply(take,function(i){z<-bootstrap_one(sim$M[i,],sim$N[i,],site,B);z[,id:=i];z}),fill=TRUE)
+ fwrite(merge(boot,sim$truth,by='id'),file.path(out,'bootstrap_diagnostic.csv'))
+}
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+message('07.03b complete: ',out)
+```
+
+No automatic model approval. Compare calibration and failures on identical strata; edgeR is R4 only. Three mixed datasets per representation are preliminary, not a precise FDR estimate. The bootstrap resolution is limited to 1/(B+1). No new production results or PAH claims are generated.

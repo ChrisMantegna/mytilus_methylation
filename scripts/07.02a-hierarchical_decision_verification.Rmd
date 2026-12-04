@@ -1,0 +1,178 @@
+---
+title: "07.02a Hierarchical decision verification"
+output: html_document
+---
+
+This pilot uses existing 07.01 panels, not a new database scan. All percentages and dispersions use the original unnormalized individual counts. No DML yield is used for parameter selection. No existing checkpoint or decision log is overwritten.
+
+## 1. Read-only verification
+
+```{r setup}
+root <- normalizePath(getwd())
+while (!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {
+  if(dirname(root)==root) stop('Project root not found')
+  root <- dirname(root)
+}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+phase3 <- file.path(run_dir,'07_hierarchical_analysis')
+checkpoint_path <- file.path(phase3,'panel_checkpoint.rds')
+cp <- readRDS(checkpoint_path)
+# Compare columns, not data.table internal attributes. Preserve order and types.
+table_values_match <- function(a,b) {
+  identical(names(a),names(b)) && identical(dim(a),dim(b)) &&
+    all(vapply(names(a),function(nm) identical(a[[nm]],b[[nm]]),logical(1)))
+}
+stopifnot('database fingerprints differ'=fingerprints_match(cp$signature$input,fingerprint(paths)))
+stopifnot('metadata source differs'=fingerprints_match(cp$signature$metadata,source_fingerprint(file.path(metadata_dir,'metadata_analysis.csv'))))
+stopifnot('code fingerprint differs; reconcile explicitly, do not bypass'=fingerprints_match(cp$signature$code,source_fingerprint(cp$signature$code$path)))
+stopifnot('metadata values differ'=table_values_match(cp$metadata,metadata))
+stopifnot('scenario values differ'=table_values_match(cp$scenarios,scenarios))
+stopifnot(cp$signature$limit==20000L,cp$signature$seed==70102L,length(cp$scans)==4L)
+stopifnot(all(vapply(cp$scans,function(a) length(a$panels)==3L && all(vapply(a$panels,nrow,integer(1))==20000L),logical(1))))
+old_matrix_path <- file.path(phase3,'03_parameter_decision_support','parameter_decision_matrix.csv')
+old_matrix <- fread(old_matrix_path)
+stopifnot(nrow(old_matrix)==12L,!anyDuplicated(old_matrix$branch))
+for(i in seq_len(nrow(scenarios))) for(r in 2:4) {
+  b <- branch_name(scenarios$minimum_coverage[i],r,scenarios$policy[i]); a <- cp$scans[[i]]
+  stopifnot(identical(as.numeric(old_matrix[branch==b,eligible_loci]),as.numeric(a$totals[r-1L])))
+  x <- get_matrices(a$panels[[r-1L]])
+  stopifnot(all(is.na(x$d)==is.na(x$m)),all(x$d[!is.na(x$d)]>=scenarios$minimum_coverage[i]),all(x$m[!is.na(x$m)]>=0),all(x$m[!is.na(x$m)]<=x$d[!is.na(x$d)]))
+  if(scenarios$policy[i]=='max100') stopifnot(all(x$d[!is.na(x$d)]<=100))
+  stopifnot(all(vapply(site_indices,function(j) all(rowSums(!is.na(x$p[,j,drop=FALSE]))>=r),logical(1))))
+}
+# A fresh output directory avoids accidental overwriting or stale mixed outputs.
+out <- file.path(phase3,'03_parameter_decision_support','07.02a_pilot',format(Sys.time(),'%Y%m%d_%H%M%S'))
+stopifnot(dir.create(out,recursive=TRUE))
+input_signature <- list(checkpoint=source_fingerprint(checkpoint_path), matrix=source_fingerprint(old_matrix_path), code=cp$signature$code, database=cp$signature$input, metadata=cp$signature$metadata)
+message('PASS: verified 12 existing panels. Outputs: ',out)
+```
+
+## 2. Representation and variable-locus dispersion
+
+Invariant means all *observed* individual percentages are equal; it does not prove biological invariance. Report all-locus and observed-variable summaries separately. Each site-locus is a descriptive unit, not an independent exposure replicate.
+
+```{r dispersion}
+site_state <- function(v) cut(v,breaks=c(-Inf,0,20,80,100,Inf),labels=c('zero','low_0_to_20','intermediate_20_to_80','high_80_to_100','above_100'),right=TRUE)
+# Explicitly separate 100% from the high category.
+state <- function(v) { ans <- as.character(site_state(v)); ans[v==100] <- 'fully_methylated'; ans }
+summarize_sd <- function(z) z[,.(site_loci=.N,variable_loci=sum(sd_pp>0),invariant_fraction=mean(sd_pp==0),median_sd=qstat(sd_pp,.5),p90_sd=qstat(sd_pp,.90),p95_sd=qstat(sd_pp,.95),variable_median_sd=qstat(sd_pp[sd_pp>0],.5),variable_p95_sd=qstat(sd_pp[sd_pp>0],.95)),by=.(branch,site_name,n_present,methylation_state)]
+disp <- list(); contrib <- list()
+for(i in seq_len(nrow(scenarios))) for(r in 2:4) {
+  a <- cp$scans[[i]]; b <- branch_name(scenarios$minimum_coverage[i],r,scenarios$policy[i]); x <- get_matrices(a$panels[[r-1L]])
+  contrib[[b]] <- data.table(branch=b,sample_code=metadata$sample_code,site_name=metadata$site_name,pah_group=metadata$pah_group,eligible_loci=a$totals[r-1L],observed_loci=a$contributions[r-1L,],fraction=a$contributions[r-1L,]/a$totals[r-1L])
+  z <- rbindlist(lapply(names(site_indices),function(s) {
+    v <- x$p[,site_indices[[s]],drop=FALSE]
+    data.table(branch=b,site_name=s,n_present=rowSums(!is.na(v)),methylation_state=state(rowMeans(v,na.rm=TRUE)),sd_pp=apply(v,1,sd,na.rm=TRUE))
+  }))
+  disp[[b]] <- summarize_sd(z)
+}
+disp <- rbindlist(disp); contrib <- rbindlist(contrib)
+fwrite(disp,file.path(out,'dispersion_by_state_representation.csv'))
+fwrite(contrib,file.path(out,'exact_individual_contribution.csv'))
+ggsave(file.path(out,'primary_individual_contribution.png'),ggplot(contrib[branch=='C5_R3'],aes(sample_code,fraction,fill=site_name))+geom_col()+coord_cartesian(ylim=c(0,1))+theme_bw()+theme(axis.text.x=element_text(angle=90)),width=10,height=5)
+```
+
+## 3. State-stratified exhaustive subsampling
+
+Within each coverage scenario, use the R4 panel as the reference and compare all subsets of size 1–3 to the observed four-individual mean. State is defined from that full mean. Report state and observed variability separately. This is conditional stability, not a prediction for new individuals or naturally missing loci.
+
+```{r subsets}
+subs <- list()
+for(i in seq_len(nrow(scenarios))) {
+  p <- get_matrices(cp$scans[[i]]$panels[[3]])$p
+  stopifnot(all(is.finite(p)))
+  for(s in names(site_indices)) {
+    v <- p[,site_indices[[s]],drop=FALSE]; ref <- rowMeans(v)
+    st <- state(ref); variable <- apply(v,1,sd)>0
+    for(r in 1:3) {
+      e <- do.call(cbind,lapply(combn(4,r,simplify=FALSE),function(j) abs(rowMeans(v[,j,drop=FALSE])-ref)))
+      d <- data.table(methylation_state=rep(st,ncol(e)),variable=rep(variable,ncol(e)),error=as.vector(e),locus=rep(seq_len(nrow(v)),ncol(e)))
+      t <- d[,.(reference_loci=uniqueN(locus),evaluations=.N,mae=mean(error),p95=qstat(error,.95),max_error=max(error),fraction_gt10=mean(error>10)),by=.(methylation_state,variable)]
+      t[,`:=`(site_name=s,coverage=scenarios$minimum_coverage[i],policy=scenarios$policy[i],subset_n=r)]
+      subs[[length(subs)+1L]] <- t
+    }
+  }
+}
+subs <- rbindlist(subs)
+fwrite(subs,file.path(out,'subsampling_by_state.csv'))
+# State categories with no variable loci are naturally absent.
+plot_sub <- subs[coverage==5 & policy=='no_upper_cap' & variable==TRUE & subset_n %in% 2:3]
+if(nrow(plot_sub)) ggsave(file.path(out,'primary_variable_subsampling.png'),ggplot(plot_sub,aes(factor(subset_n),p95,color=site_name,group=site_name))+geom_line()+geom_point()+geom_hline(yintercept=10,linetype=2)+facet_wrap(~methylation_state)+theme_bw()+labs(x='Individuals per site',y='95th percentile deviation (pp)'),width=10,height=6)
+```
+
+## 4. Balanced null reference for site structure
+
+Use the complete C5_R4 panel only. Exclude globally invariant loci (undefined fraction). For each of 199 random assignments, permute all 24 individual profiles together into six groups of four. This preserves genome-wide dependence across loci and observed individual profiles. The null assumes individual profiles exchangeable; field history, batch and relatedness could violate this. Report a descriptive reference distribution, not a test of PAH or an estimate of causal variance. The mean null fraction is comparable to 5/23; the median is not expected to equal that number exactly.
+
+```{r null_reference}
+set.seed(70211L)
+n_perm <- 199L
+primary_i <- which(scenarios$minimum_coverage==5 & scenarios$policy=='no_upper_cap')
+stopifnot(length(primary_i)==1L)
+p <- get_matrices(cp$scans[[primary_i]]$panels[[3]])$p
+stopifnot(all(is.finite(p)))
+centered <- p-rowMeans(p); total <- rowSums(centered^2)
+keep <- total>0; centered <- centered[keep,,drop=FALSE]; total <- total[keep]
+stopifnot(nrow(centered)>1)
+frac <- function(groups) {
+  between <- Reduce(`+`,lapply(groups,function(j) rowSums(centered[,j,drop=FALSE])^2/length(j)))
+  between/total
+}
+obs <- frac(site_indices)
+null <- rbindlist(lapply(seq_len(n_perm),function(i) {
+  f <- frac(split(sample.int(24),rep(1:6,each=4)))
+  data.table(draw=i,mean_fraction=mean(f),median_fraction=median(f))
+}))
+null_summary <- data.table(metric=c('mean_fraction','median_fraction'),observed=c(mean(obs),median(obs)),null_mean=c(mean(null$mean_fraction),mean(null$median_fraction)),null_p025=c(qstat(null$mean_fraction,.025),qstat(null$median_fraction,.025)),null_p975=c(qstat(null$mean_fraction,.975),qstat(null$median_fraction,.975)),variable_loci=length(obs),permutations=n_perm)
+fwrite(null,file.path(out,'site_null_draws.csv')); fwrite(null_summary,file.path(out,'site_null_summary.csv'))
+ggsave(file.path(out,'site_null_mean.png'),ggplot(null,aes(mean_fraction))+geom_histogram(bins=25)+geom_vline(xintercept=mean(obs),color='red',linewidth=1)+theme_bw()+labs(x='Mean between-site fraction',title='Complete Cov5 panel: observed versus shuffled groups'),width=8,height=5)
+print(null_summary)
+```
+
+## 5. Comparable-coordinate structure and PCA composition sensitivity
+
+Starting from the same C3_R2 panel, derive complete 24-individual panels at each coverage policy. PCA on the exact same complete coordinates is identical by construction; do not call it independent validation. Compare sample distances on nested complete panels to quantify coordinate-selection sensitivity. Pairwise distances are descriptive and dependent.
+
+```{r pca}
+base <- get_matrices(cp$scans[[1]]$panels[[1]])
+base_complete <- complete.cases(base$p) & apply(base$p,1,function(v) all(is.finite(v)) && sd(v)>0)
+stopifnot(sum(base_complete)>=2)
+refdist <- as.vector(dist(t(base$p[base_complete,,drop=FALSE])))/sqrt(sum(base_complete))
+pcsummary <- list()
+for(i in seq_len(nrow(scenarios))) {
+  k <- scenarios$minimum_coverage[i]; pol <- scenarios$policy[i]
+  valid <- !is.na(base$d)&base$d>=k
+  if(pol=='max100') valid <- valid & base$d<=100
+  sel <- base_complete & rowSums(valid)==24L
+  n <- sum(sel); b <- branch_name(k,4,pol)
+  rho <- NA_real_
+  if(n>=2) {
+    y <- base$p[sel,,drop=FALSE]; dd <- as.vector(dist(t(y)))/sqrt(n)
+    if(sd(dd)>0 && sd(refdist)>0) rho <- cor(dd,refdist,method='spearman')
+    fit <- prcomp(t(y),center=TRUE,scale.=FALSE)
+    scores <- data.table(sample_code=metadata$sample_code,site_name=metadata$site_name,pah_group=metadata$pah_group,PC1=fit$x[,1],PC2=fit$x[,2])
+    fwrite(scores,file.path(out,paste0(b,'_matched_PCA.csv')))
+    fwrite(data.table(PC=seq_along(fit$sdev),fraction=fit$sdev^2/sum(fit$sdev^2)),file.path(out,paste0(b,'_matched_PCA_variance.csv')))
+    ggsave(file.path(out,paste0(b,'_matched_PCA.png')),ggplot(scores,aes(PC1,PC2,color=site_name,shape=pah_group))+geom_point(size=3)+theme_bw()+labs(title=paste(b,n,'variable loci')),width=8,height=6)
+  }
+  pcsummary[[b]] <- data.table(branch=b,complete_variable_loci=n,baseline_complete_variable_loci=sum(base_complete),distance_rank_correlation=rho)
+}
+fwrite(rbindlist(pcsummary),file.path(out,'matched_pca_support.csv'))
+```
+
+## 6. Decision gate and provenance
+
+This is a proposed decision log, not automatic approval. The pilot is not powered to establish PAH effects. No normalization is needed for equal-individual methylation proportions; downstream count models should use original counts and explicitly model dispersion rather than silently scale counts. Historical reproduction may require its original normalization settings.
+
+```{r decision}
+chosen <- c('C5_R3','C3_R3','C10_R3','C5_R2','C5_R4','C5_R3_max100')
+proposal <- copy(old_matrix[branch %in% chosen]); proposal[,role:=ifelse(branch=='C5_R3','primary candidate','sensitivity')]; proposal[,selection:='pending pilot review']
+fwrite(proposal,file.path(out,'proposed_parameter_selection.csv'))
+log <- data.table(decision=c('primary branch','sensitivity branches','normalization','site-aware inference','variance interpretation','state-specific stability'),status='pending review',evidence=c('C5_R3: 1207640 eligible loci; R4-reference MAE 1.87 pp, p95 6.65 pp','One parameter changed per branch','Raw count ratios retained; no rescaling in pilot','Six sites; three per PAH class','Balanced complete-panel null comparison','State-stratified R4 subset errors'),rationale=c('Trade-off between representation and precision','Assess parameter sensitivity','Preserve observed counts and individual weighting','Avoid treating 24 individuals as independent exposure units','Unadjusted fraction includes finite-group sampling variation','Aggregate errors may obscure variable-locus instability'),date='')
+fwrite(log,file.path(out,'proposed_decision_log.csv'))
+stopifnot(fingerprints_match(input_signature$checkpoint,source_fingerprint(checkpoint_path)),fingerprints_match(input_signature$matrix,source_fingerprint(old_matrix_path)),fingerprints_match(input_signature$database,fingerprint(paths)),fingerprints_match(input_signature$metadata,source_fingerprint(file.path(metadata_dir,'metadata_analysis.csv'))),fingerprints_match(input_signature$code,source_fingerprint(input_signature$code$path)))
+saveRDS(list(input=input_signature,seed=70211L,n_perm=n_perm,output=out,script_md5=tools::md5sum(file.path(root,'scripts','07.02a-hierarchical_decision_verification.Rmd'))),file.path(out,'pilot_manifest.rds'))
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+message('PILOT COMPLETE; review outputs before approving production DML analysis: ',out)
+```

@@ -1,0 +1,139 @@
+---
+title: "07.03c Genome-wide site differential methylation"
+output: html_document
+---
+
+Six fixed sites, not PAH inference. Run verification first.
+
+```{r setup}
+root <- normalizePath(getwd())
+while (!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {
+  if(dirname(root)==root) stop('Project root not found')
+  root <- dirname(root)
+}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+phase3 <- file.path(run_dir,'07_hierarchical_analysis')
+checkpoint_path <- file.path(phase3,'panel_checkpoint.rds')
+cp <- readRDS(checkpoint_path)
+# Compare columns, not data.table internal attributes. Preserve order and types.
+table_values_match <- function(a,b) {
+  identical(names(a),names(b)) && identical(dim(a),dim(b)) &&
+    all(vapply(names(a),function(nm) identical(a[[nm]],b[[nm]]),logical(1)))
+}
+stopifnot('database fingerprints differ'=fingerprints_match(cp$signature$input,fingerprint(paths)))
+stopifnot('metadata source differs'=fingerprints_match(cp$signature$metadata,source_fingerprint(file.path(metadata_dir,'metadata_analysis.csv'))))
+stopifnot('code fingerprint differs; reconcile explicitly, do not bypass'=fingerprints_match(cp$signature$code,source_fingerprint(cp$signature$code$path)))
+stopifnot('metadata values differ'=table_values_match(cp$metadata,metadata))
+stopifnot('scenario values differ'=table_values_match(cp$scenarios,scenarios))
+stopifnot(cp$signature$limit==20000L,cp$signature$seed==70102L,length(cp$scans)==4L)
+stopifnot(all(vapply(cp$scans,function(a) length(a$panels)==3L && all(vapply(a$panels,nrow,integer(1))==20000L),logical(1))))
+old_matrix_path <- file.path(phase3,'03_parameter_decision_support','parameter_decision_matrix.csv')
+old_matrix <- fread(old_matrix_path)
+stopifnot(nrow(old_matrix)==12L,!anyDuplicated(old_matrix$branch))
+for(i in seq_len(nrow(scenarios))) for(r in 2:4) {
+  b <- branch_name(scenarios$minimum_coverage[i],r,scenarios$policy[i]); a <- cp$scans[[i]]
+  stopifnot(identical(as.numeric(old_matrix[branch==b,eligible_loci]),as.numeric(a$totals[r-1L])))
+  x <- get_matrices(a$panels[[r-1L]])
+  stopifnot(all(is.na(x$d)==is.na(x$m)),all(x$d[!is.na(x$d)]>=scenarios$minimum_coverage[i]),all(x$m[!is.na(x$m)]>=0),all(x$m[!is.na(x$m)]<=x$d[!is.na(x$d)]))
+  if(scenarios$policy[i]=='max100') stopifnot(all(x$d[!is.na(x$d)]<=100))
+  stopifnot(all(vapply(site_indices,function(j) all(rowSums(!is.na(x$p[,j,drop=FALSE]))>=r),logical(1))))
+}
+primary <- which(scenarios$minimum_coverage==5 & scenarios$policy=='no_upper_cap')
+stopifnot(length(primary)==1L,cp$scans[[primary]]$totals[2]==1207640)
+panel <- cp$scans[[primary]]$panels[[2]]
+x <- get_matrices(panel)
+site <- factor(metadata$site_name)
+stopifnot(nlevels(site)==6L,all(table(site)==4L))
+source(file.path(root,'scripts','phase3_dss_production_helpers.R'))
+stopifnot(as.character(packageVersion('DSS'))=='2.58.0',as.character(packageVersion('bsseq'))=='1.46.0')
+# Set to the actual 07.03b full-pilot output file if moved.
+pilot_file <- file.path(phase3,'04_site_contrasts','07.03b_model_refinement')
+files <- list.files(pilot_file,pattern='^observed_fits\\.csv$',recursive=TRUE,full.names=TRUE)
+files <- files[grepl('/pilot_',files)]
+stopifnot('Select one full-pilot observed_fits.csv explicitly if multiple exist'=length(files)==1L)
+pilot_file <- files[1]
+profile <- 'production' # change to 'production' only after reviewing verification
+approve_production <- TRUE # explicit acknowledgement after verification
+chunk <- 10000L
+run_name <- 'C5_R3_DSS258_v1' # keep unchanged to resume; new name for a new run
+out <- file.path(phase3,'04_site_contrasts','07.03c',run_name)
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+ns <- asNamespace('DSS'); fn <- grep('DMLtest.multiFactor|DMLfit.oneCG|DMLfit.multiFactor',ls(ns,all.names=TRUE),value=TRUE)
+writeLines(capture.output(for(nm in fn){cat('\n',nm,'\n');print(get(nm,ns))}),file.path(out,'DSS_installed_methods.txt'))
+site_map <- data.table(site_id=paste0('S',1:6),site_name=levels(site));fwrite(site_map,file.path(out,'site_order.csv'))
+stopifnot(profile %in% c('verify','production'))
+```
+
+## Reproduce the calibrated model and check batch invariance
+
+```{r verification}
+old<-fread(pilot_file)[model=='DSS_general'];stopifnot(nrow(old)==2000L,!anyDuplicated(old$id),all(old$id %in% seq_len(nrow(panel))))
+q<-panel[old$id];stopifnot(all(q$chr==old$chr),all(q$start==old$start),all(q$end==old$end),all(q$strand==old$strand))
+a<-fit_site_batch(q,site)
+b<-rbindlist(lapply(split(seq_len(nrow(q)),ceiling(seq_len(nrow(q))/137)),function(i)fit_site_batch(q[i],site)))
+# split factor ordering is numeric for numeric grouping; compare coordinates explicitly.
+stopifnot(all(a$chr==b$chr),all(a$start==b$start),all(a$end==b$end),all(a$strand==b$strand))
+match_num<-function(a,b) isTRUE(all.equal(a,b,tolerance=1e-9,check.attributes=FALSE))
+checks<-data.table(check=c('pilot_raw_p','pilot_status','batch_raw_p','batch_fitted_range','batch_status','pilot_fitted_range'),pass=c(match_num(a$p,old$p),identical(a$status,old$status),match_num(a$p,b$p),match_num(a$fitted_range_pp,b$fitted_range_pp),identical(a$status,b$status),match_num(a$fitted_range_pp,old$fitted_range_pp)))
+fwrite(checks,file.path(out,'verification.csv'));print(checks);stopifnot(all(checks$pass))
+message('PASS: calibrated model reproduced and batch invariance verified. Review DSS_installed_methods.txt before approval.')
+```
+
+## Production batches (read-only database; restart replays input stream)
+
+```{r production}
+if(profile=='production') {
+ stopifnot(approve_production,all(checks$pass))
+ u<-readRDS(united_files[primary])$object
+ sig<-list(input=as.data.frame(fingerprint(paths)),metadata=tools::md5sum(file.path(metadata_dir,'metadata_analysis.csv')),code=tools::md5sum(file.path(root,'scripts',c('07.03c-site_differential_methylation.Rmd','phase3_dss_production_helpers.R','phase3_validate_inputs.R','phase3_hierarchical_helpers.R','phase2_verified_helpers.R'))),pilot=tools::md5sum(pilot_file),checkpoint=tools::md5sum(checkpoint_path),versions=sapply(c('DSS','bsseq','data.table','methylKit'),function(z)as.character(packageVersion(z))),R=R.version.string,chunk=chunk,site=as.character(site))
+ manifest<-file.path(out,'manifest.rds');if(file.exists(manifest))stopifnot(identical(readRDS(manifest),sig)) else write_new_rds(sig,manifest)
+ batch_dir<-file.path(out,'batches');dir.create(batch_dir,showWarnings=FALSE)
+ scan_run<-function(){
+  con<-gzfile(getDBPath(u),'rt');on.exit(close(con)); batch<-0L; universe<-0; total<-0
+  repeat {
+   lines<-readLines(con,n=chunk,warn=FALSE);if(!length(lines))break
+   lines<-lines[nzchar(lines)&!startsWith(lines,'#')];if(!length(lines))next
+   batch<-batch+1L; universe<-universe+length(lines);q<-parse_site_chunk(lines,u);total<-total+nrow(q)
+   dest<-file.path(batch_dir,sprintf('batch_%07d.rds',batch))
+   if(file.exists(dest)){
+    saved<-readRDS(dest);stopifnot(saved$input_rows==length(lines),identical(saved$input_md5,digest::digest(lines,algo='sha256')),nrow(saved$result)==nrow(q));next
+   }
+   warns<-character();res<-if(nrow(q))withCallingHandlers(fit_site_batch(q,site),warning=function(w){warns<<-c(warns,conditionMessage(w));invokeRestart('muffleWarning')}) else q[,.(chr,start,end,strand)]
+   write_new_rds(list(input_rows=length(lines),input_md5=digest::digest(lines,algo='sha256'),result=res,warnings=unique(warns)),dest)
+   if(batch%%100L==0L)message('Batch ',batch,'; eligible ',total)
+  }
+  stopifnot(universe==as.numeric(slot(u,'num.records')),total==1207640,length(list.files(batch_dir,pattern='^batch_.*\\.rds$'))==batch,fingerprints_match(cp$signature$input,fingerprint(paths)))
+  list(batches=batch,universe=universe,eligible=total)
+ }
+ accounting<-scan_run();print(accounting)
+ saveRDS(accounting,file.path(out,'scan_complete.rds'))
+} else message('Verification only: no genome-wide scan performed.')
+```
+
+## Global testing family and descriptive pairwise contrasts
+
+```{r finalize}
+if(profile=='production') {
+ stopifnot(approve_production,all(checks$pass),file.exists(file.path(out,'scan_complete.rds')))
+ files<-list.files(batch_dir,pattern='^batch_.*\\.rds$',full.names=TRUE);stopifnot(length(files)==accounting$batches)
+ results<-rbindlist(lapply(files,function(f)readRDS(f)$result),fill=TRUE)
+ stopifnot(nrow(results)==1207640,!anyDuplicated(results[,.(chr,start,end,strand)]))
+ valid<-is.finite(results$p);stopifnot(all(results$p[valid]>=0&results$p[valid]<=1))
+ # Preserve NA for failed fits; count every eligible locus in BH denominator.
+ results[,q_global:=NA_real_];results[valid,q_global:=p.adjust(p,method='BH',n=nrow(results))]
+ results[,`:=`(FDR01=!is.na(q_global)&q_global<=.01,FDR05=!is.na(q_global)&q_global<=.05)]
+ fwrite(results,file.path(out,'all_site_results.csv.gz'))
+ fwrite(results[FDR05==TRUE],file.path(out,'site_DML_FDR05.csv'))
+ fwrite(results[FDR01==TRUE],file.path(out,'site_DML_FDR01.csv'))
+ fwrite(results[,.(loci=.N),by=status],file.path(out,'fit_status.csv'))
+ fwrite(results[,.(eligible=.N,valid=sum(is.finite(p)),failed=sum(!is.finite(p)),FDR01=sum(FDR01),FDR05=sum(FDR05),range25=sum(observed_range_pp>=25),range55=sum(observed_range_pp>=55))],file.path(out,'production_summary.csv'))
+ # Descriptive only; no post-selection significance claims.
+ candidates<-results[FDR05==TRUE|observed_range_pp>=55]
+ pairs<-combn(1:6,2); pairwise<-rbindlist(lapply(seq_len(ncol(pairs)),function(k){i<-pairs[1,k];j<-pairs[2,k]; candidates[,.(chr,start,end,strand,site_a=levels(site)[i],site_b=levels(site)[j],delta_pp=get(paste0('S',j,'_mean_pp'))-get(paste0('S',i,'_mean_pp')),q_global)]}))
+ fwrite(pairwise,file.path(out,'descriptive_pairwise_candidates.csv.gz'))
+ fwrite(results[!valid],file.path(out,'failed_loci.csv.gz'))
+ message('Completed global BH and descriptive summaries; inspect failure and warning records before interpretation.')
+}
+```

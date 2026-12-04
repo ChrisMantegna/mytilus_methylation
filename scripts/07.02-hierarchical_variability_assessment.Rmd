@@ -1,0 +1,164 @@
+---
+title: "07.02 Hierarchical variability and decision support"
+output: html_document
+---
+
+## 1. Reopen verified 07.01 panels
+
+```{r setup}
+root <- normalizePath(getwd())
+while (!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {
+  if(dirname(root)==root) stop('Project root not found')
+  root <- dirname(root)
+}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+phase3 <- file.path(run_dir,'07_hierarchical_analysis')
+cp <- readRDS(file.path(phase3,'panel_checkpoint.rds'))
+stopifnot(fingerprints_match(cp$signature$input,fingerprint(paths)), fingerprints_match(cp$signature$metadata,source_fingerprint(file.path(metadata_dir,'metadata_analysis.csv'))),fingerprints_match(cp$signature$code,source_fingerprint(cp$signature$code$path)),identical(cp$metadata, metadata),scenarios_match(cp$scenarios, scenarios))
+out <- file.path(phase3,'02_hierarchical_variability'); dir.create(out,showWarnings=FALSE)
+decision <- file.path(phase3,'03_parameter_decision_support'); dir.create(decision,showWarnings=FALSE)
+```
+
+## 2. Within-site dispersion and descriptive variance partition
+
+Within-site metrics use all observed individuals. The descriptive between-site fraction uses a balanced distribution of six equally weighted sites and equally weighted observed individuals within each site; it is not a random-effects ICC and includes measurement noise.
+
+```{r dispersion}
+rows <- list()
+for(i in seq_len(nrow(scenarios))) for(r in 2:4) {
+  a <- cp$scans[[i]]; q <- a$panels[[r-1L]]; b <- branch_name(scenarios$minimum_coverage[i],r,scenarios$policy[i])
+  d <- file.path(out,b); dir.create(d,showWarnings=FALSE)
+  record <- data.table(branch=b,coverage=scenarios$minimum_coverage[i],min_per_site=r,policy=scenarios$policy[i],eligible_loci=a$totals[r-1L],universe=a$universe,percent_universe=100*a$totals[r-1L]/a$universe,panel_loci=if(is.null(q)) 0L else nrow(q),min_individual_fraction=if(a$totals[r-1L]) min(a$contributions[r-1L,])/a$totals[r-1L] else NA_real_,median_site_sd=NA_real_,median_between_fraction=NA_real_,median_within_rmse=NA_real_,median_between_rmse=NA_real_,median_between_same_group_rmse=NA_real_,median_between_group_rmse=NA_real_,pca_complete_loci=NA_integer_)
+  if(!is.null(q)&&nrow(q)) {
+    x <- get_matrices(q); p <- x$p; coord <- q[,1:4]
+    stat <- rbindlist(lapply(names(site_indices),function(s) {
+      j <- site_indices[[s]]; v <- p[,j,drop=FALSE]
+      cbind(coord,data.table(site_name=s,n=rowSums(!is.na(v)),mean_pct=rowMeans(v,na.rm=TRUE),median_pct=apply(v,1,median,na.rm=TRUE),sd_pp=apply(v,1,sd,na.rm=TRUE),range_pp=apply(v,1,function(w) diff(range(w,na.rm=TRUE))),mad_pp=apply(v,1,mad,na.rm=TRUE),mean_depth=rowMeans(x$d[,j,drop=FALSE],na.rm=TRUE)))
+    }))
+    fwrite(stat,file.path(d,'within_site_panel.csv'))
+    mu <- do.call(cbind,lapply(site_indices,function(j) rowMeans(p[,j,drop=FALSE],na.rm=TRUE)))
+    w <- do.call(cbind,lapply(site_indices,function(j) {v<-p[,j,drop=FALSE]; rowMeans((v-rowMeans(v,na.rm=TRUE))^2,na.rm=TRUE)}))
+    between <- rowMeans((mu-rowMeans(mu))^2); within <- rowMeans(w); fraction <- ifelse(between+within>0,between/(between+within),NA_real_)
+    fwrite(cbind(coord,data.table(between_var=between,within_var=within,between_fraction=fraction)),file.path(d,'descriptive_variance.csv'))
+    record$median_site_sd <- qstat(stat$sd_pp,.5); record$median_between_fraction <- qstat(fraction,.5)
+    pair <- fread(file.path(phase3,'01_individual_structure',b,'panel_pairwise.csv'))
+    record$median_within_rmse <- qstat(pair[category=='within_site',rmse],.5); record$median_between_rmse <- qstat(pair[category!='within_site',rmse],.5)
+    record$median_between_same_group_rmse <- qstat(pair[category=='between_site_same_group',rmse],.5); record$median_between_group_rmse <- qstat(pair[category=='between_group',rmse],.5)
+    record$pca_complete_loci <- fread(file.path(phase3,'01_individual_structure',b,'pca_support.csv'))$complete_variable_loci
+    ggsave(file.path(d,'within_site_sd.png'),ggplot(stat,aes(site_name,sd_pp))+geom_boxplot(outlier.shape=NA)+theme_bw()+theme(axis.text.x=element_text(angle=45,hjust=1)),width=9,height=5)
+  }
+  rows[[b]] <- record
+}
+```
+
+## 3. Exhaustive subsampling on fully represented site-locus combinations
+
+Use R4 panels for each coverage scenario, a common internal reference for R2 and R3 within that scenario. Each subset is compared to the full four-individual mean; R4 has zero deviation by construction. Conditional on complete loci, not independent validation. Save per-site and pooled summaries. One-individual results are diagnostic only.
+
+```{r subsampling}
+sub <- list()
+for(i in seq_len(nrow(scenarios))) {
+  q <- cp$scans[[i]]$panels[[3]]; if(is.null(q)||!nrow(q)) next
+  p <- get_matrices(q)$p
+  for(r in 1:4) {
+    vals <- lapply(names(site_indices),function(s) {
+      v <- p[,site_indices[[s]],drop=FALSE]; ref <- rowMeans(v)
+      e <- do.call(cbind,lapply(combn(4,r,simplify=FALSE),function(j) abs(rowMeans(v[,j,drop=FALSE])-ref)))
+      data.table(site_name=s,error=as.vector(e))
+    })
+    err <- rbindlist(vals)
+    sm <- err[,.(evaluations=.N,mae=mean(error),p95=qstat(error,.95),max_error=max(error)),by=site_name]
+    sm <- rbind(sm,err[,.(site_name='ALL',evaluations=.N,mae=mean(error),p95=qstat(error,.95),max_error=max(error))])
+    sm[,`:=`(coverage=scenarios$minimum_coverage[i],policy=scenarios$policy[i],subset_n=r,reference_loci=nrow(q))]
+    sub[[length(sub)+1L]] <- sm
+  }
+}
+sub <- rbindlist(sub); fwrite(sub,file.path(out,'exhaustive_subsampling.csv'))
+if(nrow(sub)) ggsave(file.path(out,'subsampling_stability.png'),ggplot(sub[site_name=='ALL'],aes(subset_n,mae,color=interaction(coverage,policy)))+geom_line()+geom_point()+geom_hline(yintercept=5,linetype=2)+theme_bw()+labs(y='Mean absolute deviation (pp)',color='Coverage / cap'),width=8,height=5)
+```
+
+## 4. Matched-coordinate measurement-depth experiment
+
+The same C10_R4 observations are used for all depths. Hypergeometric downsampling simulates sampling without replacement from observed counts, not an independent technical replicate. Original counts at shared coordinates do not change when a filtering threshold changes. Twenty draws per depth, fixed seed. Compare simulated site dispersion and deviations from the original observed proportions.
+
+```{r depth}
+set.seed(70204L)
+q <- cp$scans[[3]]$panels[[3]]; depth_results <- list()
+if(!is.null(q)&&nrow(q)) {
+  x <- get_matrices(q); stopifnot(all(x$d>=10))
+  # Limit matched simulation panel to 5000 random-priority loci for runtime.
+  n <- min(nrow(q),5000L); m <- x$m[seq_len(n),,drop=FALSE]; d <- x$d[seq_len(n),,drop=FALSE]; p <- 100*m/d
+  for(k in c(3L,5L,10L)) for(rep in 1:20) {
+    sim <- matrix(100*rhyper(length(m),as.vector(m),as.vector(d-m),k)/k,nrow=n)
+    for(s in names(site_indices)) {
+      j <- site_indices[[s]]
+      depth_results[[length(depth_results)+1L]] <- data.table(depth=k,draw=rep,site_name=s,loci=n,individual_mae=mean(abs(sim[,j]-p[,j])),site_mean_mae=mean(abs(rowMeans(sim[,j])-rowMeans(p[,j]))),median_sim_sd=median(apply(sim[,j],1,sd)),median_original_sd=median(apply(p[,j],1,sd)))
+    }
+  }
+}
+if(length(depth_results)) fwrite(rbindlist(depth_results),file.path(out,'matched_depth_simulation.csv'))
+```
+
+## 5. Matched-coordinate filtering and structure sensitivity
+
+Use the uniform C3_R2 panel as a common coordinate universe. Reapply the fixed depth and site rules to its observed counts; any higher-threshold eligible locus must be eligible in this baseline. This produces sampled overlap estimates (not exact genome-wide counts). On overlapping coordinates compare equally weighted site means and pairwise RMSE against C3 observations at the same coordinates. Differences arise from observation removal, not rescaling counts. Complete-site subsets may be enriched for high coverage; characterize dispersion conditional on representation in the same baseline panel.
+
+```{r matched}
+baseq <- cp$scans[[1]]$panels[[1]]
+matched <- list(); bias <- list()
+if(!is.null(baseq)&&nrow(baseq)) {
+  x <- get_matrices(baseq); p <- x$p
+  for(i in seq_len(nrow(scenarios))) {
+    k <- scenarios$minimum_coverage[i]; policy_i <- scenarios$policy[i]
+    keep <- !is.na(x$d)&x$d>=k
+    if(policy_i=='max100') keep <- keep & x$d<=100
+    v <- p; v[!keep] <- NA_real_
+    ns <- do.call(cbind,lapply(site_indices,function(j) rowSums(!is.na(v[,j,drop=FALSE]))))
+    mn <- apply(ns,1,min)
+    for(r in 2:4) {
+      eligible <- mn>=r; n <- sum(eligible); b <- branch_name(k,r,policy_i)
+      delta <- numeric(); a_dist <- b_dist <- numeric()
+      if(n) {
+        for(j in site_indices) delta <- c(delta,abs(rowMeans(v[eligible,j,drop=FALSE],na.rm=TRUE)-rowMeans(p[eligible,j,drop=FALSE],na.rm=TRUE)))
+        for(j in combn(24,2,simplify=FALSE)) {
+          a <- p[eligible,j,drop=FALSE]; bb <- v[eligible,j,drop=FALSE]
+          aa <- complete.cases(a); cc <- complete.cases(bb)
+          a_dist <- c(a_dist,if(any(aa)) sqrt(mean((a[aa,1]-a[aa,2])^2)) else NA_real_)
+          b_dist <- c(b_dist,if(any(cc)) sqrt(mean((bb[cc,1]-bb[cc,2])^2)) else NA_real_)
+        }
+      }
+      ok <- is.finite(a_dist)&is.finite(b_dist)
+      matched[[b]] <- data.table(branch=b,baseline_panel=nrow(p),overlap_loci=n,overlap_fraction=n/nrow(p),matched_site_mean_mae=meanfinite(delta),matched_site_mean_p95=qstat(delta,.95),distance_rank_correlation=if(sum(ok)>2 && sd(a_dist[ok])>0 && sd(b_dist[ok])>0) cor(a_dist[ok],b_dist[ok],method='spearman') else NA_real_,distance_pairs=sum(ok))
+    }
+    for(s in names(site_indices)) {
+      j <- site_indices[[s]]; sdv <- apply(v[,j,drop=FALSE],1,sd,na.rm=TRUE)
+      bias[[length(bias)+1L]] <- data.table(site_name=s,coverage=k,policy=policy_i,n_present=ns[,match(s,names(site_indices))],sd_pp=sdv)[,.(loci=.N,median_sd=qstat(sd_pp,.5)),by=.(site_name,coverage,policy,n_present)]
+    }
+  }
+}
+matched <- rbindlist(matched); bias <- rbindlist(bias)
+if(nrow(matched)) fwrite(matched,file.path(out,'matched_filtering_sensitivity.csv'))
+if(nrow(bias)) fwrite(bias,file.path(out,'representation_conditioned_dispersion.csv'))
+```
+
+## 6. Parameter decision support (no automatic selection)
+
+```{r decision}
+mat <- rbindlist(rows)
+if(nrow(matched)) mat <- merge(mat,matched,by="branch",all.x=TRUE)
+if(nrow(sub)) {
+  ss <- sub[site_name=='ALL',.(coverage,policy,min_per_site=subset_n,reference_loci,subset_mae=mae,subset_p95=p95)]
+  mat <- merge(mat,ss,by=c('coverage','policy','min_per_site'),all.x=TRUE)
+} else mat[,`:=`(reference_loci=NA_integer_,subset_mae=NA_real_,subset_p95=NA_real_)]
+base <- mat[branch=='C3_R2',eligible_loci]; stopifnot(length(base)==1L)
+mat[,pct_of_C3_R2:=if(base>0) 100*eligible_loci/base else NA_real_]
+mat[,`:=`(mae_benchmark=ifelse(is.na(subset_mae),'not evaluated',ifelse(subset_mae<=5,'meets','exceeds')),p95_benchmark=ifelse(is.na(subset_p95),'not evaluated',ifelse(subset_p95<=10,'meets','exceeds')),selection='pending review')]
+fwrite(mat,file.path(decision,'parameter_decision_matrix.csv'))
+print(mat)
+log <- file.path(decision,'decision_log.csv')
+if(!file.exists(log)) fwrite(data.table(decision=c('primary branch','sensitivity branches','normalization','site-aware inference'),status='pending',evidence='',rationale='',date=''),log)
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+```
+
+Review representation, within-site dispersion, conditional subset stability, matched-depth simulation and coverage cap sensitivity before any DML analysis. Do not use DML yield to select parameters. R4 subset error is structurally zero, not evidence of a true site mean. No automatic selection.

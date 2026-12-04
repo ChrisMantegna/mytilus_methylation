@@ -1,0 +1,151 @@
+---
+title: "07.03a Site differential methylation model pilot"
+output: html_document
+---
+
+Fixed six-site omnibus comparison, not a PAH test. Original counts, C5_R3 primary. No database rescan or edits to previous checkpoints. Models are candidates, not approved production methods.
+
+## Setup and verification
+
+```{r setup}
+root <- normalizePath(getwd())
+while (!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {
+  if(dirname(root)==root) stop('Project root not found')
+  root <- dirname(root)
+}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+phase3 <- file.path(run_dir,'07_hierarchical_analysis')
+checkpoint_path <- file.path(phase3,'panel_checkpoint.rds')
+cp <- readRDS(checkpoint_path)
+# Compare columns, not data.table internal attributes. Preserve order and types.
+table_values_match <- function(a,b) {
+  identical(names(a),names(b)) && identical(dim(a),dim(b)) &&
+    all(vapply(names(a),function(nm) identical(a[[nm]],b[[nm]]),logical(1)))
+}
+stopifnot('database fingerprints differ'=fingerprints_match(cp$signature$input,fingerprint(paths)))
+stopifnot('metadata source differs'=fingerprints_match(cp$signature$metadata,source_fingerprint(file.path(metadata_dir,'metadata_analysis.csv'))))
+stopifnot('code fingerprint differs; reconcile explicitly, do not bypass'=fingerprints_match(cp$signature$code,source_fingerprint(cp$signature$code$path)))
+stopifnot('metadata values differ'=table_values_match(cp$metadata,metadata))
+stopifnot('scenario values differ'=table_values_match(cp$scenarios,scenarios))
+stopifnot(cp$signature$limit==20000L,cp$signature$seed==70102L,length(cp$scans)==4L)
+stopifnot(all(vapply(cp$scans,function(a) length(a$panels)==3L && all(vapply(a$panels,nrow,integer(1))==20000L),logical(1))))
+old_matrix_path <- file.path(phase3,'03_parameter_decision_support','parameter_decision_matrix.csv')
+old_matrix <- fread(old_matrix_path)
+stopifnot(nrow(old_matrix)==12L,!anyDuplicated(old_matrix$branch))
+for(i in seq_len(nrow(scenarios))) for(r in 2:4) {
+  b <- branch_name(scenarios$minimum_coverage[i],r,scenarios$policy[i]); a <- cp$scans[[i]]
+  stopifnot(identical(as.numeric(old_matrix[branch==b,eligible_loci]),as.numeric(a$totals[r-1L])))
+  x <- get_matrices(a$panels[[r-1L]])
+  stopifnot(all(is.na(x$d)==is.na(x$m)),all(x$d[!is.na(x$d)]>=scenarios$minimum_coverage[i]),all(x$m[!is.na(x$m)]>=0),all(x$m[!is.na(x$m)]<=x$d[!is.na(x$d)]))
+  if(scenarios$policy[i]=='max100') stopifnot(all(x$d[!is.na(x$d)]<=100))
+  stopifnot(all(vapply(site_indices,function(j) all(rowSums(!is.na(x$p[,j,drop=FALSE]))>=r),logical(1))))
+}
+primary <- which(scenarios$minimum_coverage==5 & scenarios$policy=='no_upper_cap')
+stopifnot(length(primary)==1L,cp$scans[[primary]]$totals[2]==1207640)
+panel <- cp$scans[[primary]]$panels[[2]]
+x <- get_matrices(panel)
+site <- factor(metadata$site_name)
+stopifnot(nlevels(site)==6L,all(table(site)==4L))
+source(file.path(root,'scripts','phase3_site_model_helpers.R'))
+# Smoke test: set profile to 'smoke' before running setup; outputs remain separate.
+profile <- 'pilot'
+stopifnot(profile %in% c('pilot','smoke'))
+real_n <- if(profile=='pilot') 500L else 12L
+sim_n <- if(profile=='pilot') 200L else 5L
+seed <- 70301L
+out <- file.path(phase3,'04_site_contrasts','07.03a_model_pilot',paste0(profile,'_',format(Sys.time(),'%Y%m%d_%H%M%S')))
+stopifnot(dir.create(out,recursive=TRUE))
+set.seed(seed)
+saveRDS(list(input=cp$signature,checkpoint=source_fingerprint(checkpoint_path),profile=profile,seed=seed,real_n=real_n,sim_n=sim_n,code_md5=tools::md5sum(file.path(root,'scripts',c('07.03a-site_differential_model_pilot.Rmd','phase3_site_model_helpers.R')))),file.path(out,'manifest.rds'))
+fwrite(data.table(site_index=seq_len(nlevels(site)),site_name=levels(site)),file.path(out,"site_order.csv"))
+message('PASS: existing panels verified; outputs: ',out)
+```
+
+## Controlled edge cases
+
+```{r edge_cases}
+edge <- list(zero=rep(0,24),one=rep(10,24),separation=ifelse(site %in% levels(site)[1:3],0,10),constant_fraction=rep(5,24),variable=rep(c(1,3,7,9),6))
+edge_results <- rbindlist(lapply(names(edge),function(nm) { z <- fit_all(edge[[nm]],rep(10,24),site); z[,case:=nm]; z }))
+fwrite(edge_results,file.path(out,'edge_cases.csv'))
+print(edge_results[,.(case,model,status,p,dispersion)])
+stopifnot(all(edge_results[case %in% c('zero','one'),p]==1))
+```
+
+## Observed locus fits
+
+A uniform random subset of the existing random panel, with no selection by significance. Each locus is a fixed-site omnibus comparison. Effect is the range of site means, not a PAH contrast. Raw p-values are diagnostic only.
+
+```{r observed}
+set.seed(seed+1L)
+ix <- sample(seq_len(nrow(panel)),real_n)
+observed <- rbindlist(lapply(ix,function(i) {
+ z <- fit_all(x$m[i,],x$d[i,],site)
+ z[,`:=`(chr=panel$chr[i],start=panel$start[i],end=panel$end[i],strand=panel$strand[i],panel_row=i,n_present=sum(!is.na(x$d[i,])),mean_depth=mean(x$d[i,],na.rm=TRUE),observed_mean=mean(x$p[i,],na.rm=TRUE),observed_range=diff(range(tapply(x$p[i,],site,mean,na.rm=TRUE))))]
+ z
+}))
+fwrite(observed,file.path(out,'observed_model_fits.csv'))
+observed_summary <- observed[,.(attempted=.N,valid=sum(is.finite(p)),failure_fraction=mean(!is.finite(p)),boundary_fraction=mean(boundary,na.rm=TRUE),median_seconds=median(seconds),total_seconds=sum(seconds),median_dispersion=median(dispersion,na.rm=TRUE)),by=model]
+fwrite(observed_summary,file.path(out,'observed_model_summary.csv'))
+print(observed_summary)
+```
+
+## Calibration and effect recovery
+
+Simulated counts use observed coverage/missingness templates. Independent individuals within fixed sites; common beta-binomial dispersion rho. The site effects are assigned symmetrically around the stated mean, clipped only by design (no clipping during simulation). Null and alternative are separate scenarios. No inference about PAH or site random effects. Each replicate is one simulated locus, shared across models. Monte Carlo estimates are conditional on these scenarios, not genome-wide FDR estimates.
+
+```{r simulation}
+set.seed(seed+2L)
+grid <- CJ(center=c(.05,.2,.5,.8,.95),rho=c(0,.05,.2),effect_pp=c(0,25,55),representation=c('R3_mixed','R4'))
+# Keep only feasible symmetric contrasts; boundary states addressed separately above.
+grid <- grid[center-effect_pp/200>0 & center+effect_pp/200<1]
+# R3_mixed templates contain at least one missing individual; R4 templates are complete.
+templates <- list(R3_mixed=which(rowSums(is.na(x$d))>0),R4=which(rowSums(is.na(x$d))==0))
+stopifnot(all(lengths(templates)>0))
+for(g in seq_len(nrow(grid))) {
+ a <- grid[g]; ans <- vector('list',sim_n)
+ for(b in seq_len(sim_n)) {
+  k <- sample(templates[[a$representation]],1L); d <- x$d[k,]; keep <- !is.na(d)
+  mu <- a$center + ifelse(as.integer(site)<=3,-1,1)*a$effect_pp/200
+  q <- mu
+  if(a$rho>0) { concentration <- (1-a$rho)/a$rho; q <- rbeta(24,mu*concentration,(1-mu)*concentration) }
+  y <- rep(NA_real_,24); y[keep] <- rbinom(sum(keep),d[keep],q[keep])
+  z <- fit_all(y,d,site)
+  z[,`:=`(scenario=g,replicate=b,center=a$center,rho=a$rho,effect_pp=a$effect_pp,representation=a$representation,template_row=k,contrast_error=contrast_pp-a$effect_pp)]
+  ans[[b]] <- z
+ }
+ # One completed scenario per file; interrupted runs retain completed outputs.
+ fwrite(rbindlist(ans),file.path(out,sprintf('simulation_%03d.csv',g)))
+ message('Completed simulation scenario ',g,' / ',nrow(grid))
+}
+fwrite(grid[,scenario:=seq_len(.N)],file.path(out,'simulation_design.csv'))
+```
+
+## Decision support
+
+Report unconditional rejection (failures count as non-rejections) and conditional rejection among successful fits, with Wilson intervals for unconditional rates. A low rejection rate caused by failures is not evidence of calibration. Effect recovery uses a signed contrast between the last and first three fixed sites in the simulation only. It is not the omnibus effect size or PAH effect.
+
+```{r decision}
+sim <- rbindlist(lapply(list.files(out,pattern='^simulation_[0-9]+[.]csv$',full.names=TRUE),fread))
+stopifnot(nrow(sim)==nrow(grid)*sim_n*3L)
+summary <- rbindlist(lapply(c(.05,.01),function(alpha) {
+ z <- sim[,.(attempted=.N,valid=sum(is.finite(p)),rejections=sum(p<=alpha,na.rm=TRUE),mean_error=mean(contrast_error,na.rm=TRUE),mae=mean(abs(contrast_error),na.rm=TRUE),median_seconds=median(seconds),failure_fraction=mean(!is.finite(p))),by=.(model,scenario,center,rho,effect_pp,representation)]
+ z[,`:=`(alpha=alpha,rejection_all=rejections/attempted,rejection_valid=ifelse(valid>0,rejections/valid,NA_real_))]
+ ci <- t(mapply(wilson,z$rejections,z$attempted)); z[,`:=`(lower=ci[,1],upper=ci[,2])]; z
+}))
+fwrite(summary,file.path(out,'simulation_calibration.csv'))
+null <- summary[effect_pp==0]; alt <- summary[effect_pp>0]
+# Flags are exploratory; 200 draws cannot establish calibration at extreme genome-wide thresholds.
+null[,flag:=ifelse(lower>alpha,'inflation signal',ifelse(upper<alpha,'conservative signal','interval includes nominal'))]
+fwrite(null,file.path(out,'null_calibration.csv')); fwrite(alt,file.path(out,'effect_recovery.csv'))
+model_decision <- null[,.(null_scenarios=.N,inflation_flags=sum(flag=='inflation signal'),worst_failure=max(failure_fraction),max_rejection=max(rejection_all)),by=.(model,alpha)]
+model_decision[,status:='pending review; no automatic selection']
+fwrite(model_decision,file.path(out,'model_decision_support.csv'))
+print(model_decision)
+ggsave(file.path(out,'null_calibration.png'),ggplot(null,aes(factor(center),rejection_all,colour=model))+geom_point(position=position_dodge(width=.5))+geom_hline(aes(yintercept=alpha),linetype=2)+facet_grid(alpha+representation~rho)+theme_bw()+labs(x='Simulated mean methylation',y='Rejection fraction'),width=12,height=8)
+ggsave(file.path(out,'effect_recovery.png'),ggplot(alt[alpha==.05],aes(factor(effect_pp),rejection_all,colour=model))+geom_point(position=position_jitter(width=.12,height=0,seed=seed))+facet_grid(representation~rho)+theme_bw()+labs(x='True contrast (percentage points)',y='Omnibus rejection fraction'),width=10,height=6)
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+message('Pilot complete: ',out)
+```
+
+No production testing is authorized by this notebook. Review convergence, boundary behavior, conditional and unconditional calibration, recovery and computational cost. Consider dispersion borrowing (e.g. DSS) if locus-wise methods are poorly calibrated. No historical q threshold is carried into this pilot.

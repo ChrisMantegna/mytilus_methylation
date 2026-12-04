@@ -131,7 +131,7 @@ message("PASS: 06.02 coverage checkpoint validated.")
 
 ```{r validate}
 thresholds <- 5L # change to 3L or 10L for uncapped runs
-upper_cap <- 100L # change to 100L only with thresholds <- 5L
+upper_cap <- NULL # change to 100L only with thresholds <- 5L
 stopifnot(length(thresholds)==1L, thresholds %in% c(3L,5L,10L),
           is.null(upper_cap) || (identical(upper_cap,100L) && thresholds==5L))
 policy <- if(is.null(upper_cap)) "no_upper_cap" else paste0("max",upper_cap)

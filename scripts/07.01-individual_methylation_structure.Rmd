@@ -1,0 +1,89 @@
+---
+title: "07.01 Individual methylation structure"
+output: html_document
+---
+
+## 1. Verified inputs and parameters
+
+Run after 06.06. Launch R with TMPDIR on LabData. No normalization, DML testing or modification of Phase II objects.
+```{r}
+#run in console
+#tempdir()
+#Sys.getenv("TMPDIR")
+```
+
+
+```{r setup}
+root <- normalizePath(getwd())
+while (!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {
+  if(dirname(root)==root) stop('Project root not found')
+  root <- dirname(root)
+}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+phase3 <- file.path(run_dir,'07_hierarchical_analysis')
+dir.create(phase3,recursive=TRUE,showWarnings=FALSE)
+panel_limit <- 20000L
+seed <- 70102L
+signature <- list(input=fingerprint(paths), metadata=source_fingerprint(file.path(metadata_dir,'metadata_analysis.csv')),
+  code=source_fingerprint(file.path(root,'scripts',c('phase2_verified_helpers.R','phase3_validate_inputs.R','phase3_hierarchical_helpers.R','07.01-individual_methylation_structure.Rmd'))), limit=panel_limit,seed=seed)
+```
+
+## 2. Exact representation and reproducible panels
+
+One scan per coverage scenario, not per representation rule. R2/R3/R4 mean at least 2/3/4 observed individuals at every site; group minimum 3R is implicit. Panels are uniform random samples of eligible coordinates, without replacement. All exact counts must agree with 06.06.
+
+```{r panels}
+checkpoint <- file.path(phase3,'panel_checkpoint.rds')
+if(file.exists(checkpoint)) {
+  cp <- readRDS(checkpoint)
+  stopifnot(fingerprints_match(cp$signature$input,signature$input), fingerprints_match(cp$signature$metadata,signature$metadata), fingerprints_match(cp$signature$code,signature$code), identical(cp$signature$limit,signature$limit), identical(cp$signature$seed,signature$seed))
+} else {
+  set.seed(seed)
+  scans <- lapply(seq_len(nrow(scenarios)),function(i) {
+    message('Scanning ',scenarios$scenario[i])
+    scan_panel(readRDS(united_files[i])$object,scenarios$minimum_coverage[i],scenarios$policy[i],panel_limit)
+  })
+  stopifnot(fingerprints_match(signature$input,fingerprint(paths)))
+  cp <- list(signature=signature,scans=scans,scenarios=scenarios,metadata=metadata)
+  atomic_rds(cp,checkpoint)
+}
+```
+
+## 3. Individual profiles and pairwise structure
+
+Pairwise distances use only shared observations; report their denominators. PCA uses complete, nonconstant loci only and is explicitly conditional on complete representation, not the entire branch. No imputation. The common C10_R4 panel is a separate reference for matched-coordinate analyses in 07.02.
+
+```{r structure}
+out <- file.path(phase3,'01_individual_structure'); dir.create(out,showWarnings=FALSE)
+for(i in seq_len(nrow(scenarios))) for(r in 2:4) {
+  a <- cp$scans[[i]]; q <- a$panels[[r-1L]]; b <- branch_name(scenarios$minimum_coverage[i],r,scenarios$policy[i])
+  d <- file.path(out,b); dir.create(d,showWarnings=FALSE)
+  fwrite(data.table(sample_code=metadata$sample_code,site_name=metadata$site_name,pah_group=metadata$pah_group,eligible_observations=a$contributions[r-1L,],eligible_loci=a$totals[r-1L]),file.path(d,'exact_individual_contribution.csv'))
+  if(is.null(q)||!nrow(q)) next
+  x <- get_matrices(q); p <- x$p
+  profile <- data.table(metadata[,c('sample_code','site_name','pah_group')],n=colSums(!is.na(p)),mean_pct=colMeans(p,na.rm=TRUE),weighted_pct=100*colSums(x$m,na.rm=TRUE)/colSums(x$d,na.rm=TRUE))
+  fwrite(profile,file.path(d,'panel_profiles.csv'))
+  pairs <- rbindlist(lapply(combn(24,2,simplify=FALSE),function(j) {
+    ok <- complete.cases(p[,j]); n <- sum(ok); y <- p[ok,j,drop=FALSE]
+    data.table(a=metadata$sample_code[j[1]],b=metadata$sample_code[j[2]],site_a=metadata$site_name[j[1]],site_b=metadata$site_name[j[2]],category=if(metadata$site_name[j[1]]==metadata$site_name[j[2]]) 'within_site' else if(metadata$treatment[j[1]]==metadata$treatment[j[2]]) 'between_site_same_group' else 'between_group',shared=n,rmse=if(n) sqrt(mean((y[,1]-y[,2])^2)) else NA_real_,correlation=if(n>2 && all(apply(y,2,sd)>0)) cor(y[,1],y[,2]) else NA_real_)
+  }))
+  fwrite(pairs,file.path(d,'panel_pairwise.csv'))
+  plot <- ggplot(pairs,aes(category,rmse))+geom_boxplot()+theme_bw()+labs(x=NULL,y='Pairwise RMSE (percentage points)')+theme(axis.text.x=element_text(angle=15,hjust=1))
+  ggsave(file.path(d,'pairwise_distance.png'),plot,width=8,height=5)
+  long <- melt(as.data.table(p),measure.vars=metadata$sample_code,variable.name='sample_code',value.name='methylation_pct',na.rm=TRUE)
+  long <- merge(long,as.data.table(metadata[,c('sample_code','site_name')]),by='sample_code')
+  ggsave(file.path(d,'individual_distributions.png'),ggplot(long,aes(sample_code,methylation_pct))+geom_boxplot(outlier.shape=NA)+facet_wrap(~site_name,scales='free_x')+theme_bw()+theme(axis.text.x=element_text(angle=90)),width=12,height=6)
+  complete <- p[complete.cases(p),,drop=FALSE]; if(nrow(complete)) complete <- complete[apply(complete,1,sd)>0,,drop=FALSE]
+  fwrite(data.table(panel_loci=nrow(p),complete_variable_loci=nrow(complete)),file.path(d,'pca_support.csv'))
+  if(nrow(complete)>=2) {
+    fit <- prcomp(t(complete),center=TRUE,scale.=FALSE)
+    scores <- data.table(metadata[,c('sample_code','site_name','pah_group')],PC1=fit$x[,1],PC2=fit$x[,2])
+    fwrite(scores,file.path(d,'pca_scores.csv')); fwrite(data.table(PC=seq_along(fit$sdev),fraction=fit$sdev^2/sum(fit$sdev^2)),file.path(d,'pca_variance.csv'))
+    ggsave(file.path(d,'pca.png'),ggplot(scores,aes(PC1,PC2,color=site_name,shape=pah_group))+geom_point(size=3)+theme_bw(),width=8,height=6)
+    hc <- hclust(dist(t(complete))/sqrt(nrow(complete)),method='average')
+    png(file.path(d,'clustering.png'),width=1200,height=800,res=120); plot(hc,main=b); dev.off()
+  }
+}
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+```
