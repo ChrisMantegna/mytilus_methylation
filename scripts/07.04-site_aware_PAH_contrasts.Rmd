@@ -1,0 +1,291 @@
+---
+title: "07.04 Site-aware PAH classification contrasts"
+output: html_document
+---
+
+The exposure unit is the site (three High and three Low). Individual means are equally weighted within sites; sites are equally weighted within classes. All effects are High minus Low, in percentage points. Exact label enumeration is an exploratory exchangeability reference, not a randomized experiment. No new confirmatory PAH DML calls are made.
+
+```{r setup}
+library(data.table)
+library(ggplot2)
+root <- normalizePath(getwd())
+while (!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {
+  if(dirname(root)==root) stop('Project root not found')
+  root <- dirname(root)
+}
+# Reuse verified input infrastructure; does not regenerate databases.
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+phase3 <- file.path(run_dir,'07_hierarchical_analysis')
+production <- file.path(phase3,'04_site_contrasts','07.03c','C5_R3_DSS258_v1')
+profile <- 'production' # switch to 'production' after smoke succeeds
+historical_file <- NULL # optional exact coordinate CSV: chr,start,end,strand
+stopifnot(profile %in% c('smoke','production'))
+source(file.path(root,'scripts','phase3_pah_helpers.R'))
+manifest <- readRDS(file.path(production,'manifest.rds'))
+accounting <- readRDS(file.path(production,'scan_complete.rds'))
+verification <- fread(file.path(production,'verification.csv'))
+# Verify completed production analysis
+stopifnot(
+  "Production verification count differs" =
+    nrow(verification) == 6L,
+
+  "Production verification did not pass" =
+    all(verification$pass),
+
+  "Eligible locus count differs" =
+    accounting$eligible == 1207640,
+
+  "Site assignments differ" =
+    identical(
+      manifest$site,
+      as.character(factor(metadata$site_name))
+    ),
+
+  "Metadata checksum differs" =
+    identical(
+      manifest$metadata,
+      tools::md5sum(
+        file.path(
+          metadata_dir,
+          "metadata_analysis.csv"
+        )
+      )
+    ),
+
+  "Input database fingerprints differ" =
+    fingerprints_match(
+      as.data.table(manifest$input),
+      as.data.table(fingerprint(paths))
+    )
+)
+
+message("PASS: 07.03c production manifest verified.")
+site_map <- fread(file.path(production,'site_order.csv'))
+stopifnot(identical(site_map$site_id,paste0('S',1:6)),identical(site_map$site_name,levels(factor(metadata$site_name))))
+meta_map <- unique(as.data.table(metadata)[,.(site_name,pah_group,treatment)])
+stopifnot(nrow(meta_map)==6L,!anyDuplicated(meta_map$site_name))
+site_map <- merge(site_map,meta_map,by='site_name',sort=FALSE)
+setorder(site_map,site_id)
+stopifnot(identical(site_map$site_id,paste0('S',1:6)),all(table(site_map$pah_group)==3L),all(site_map$pah_group %in% c('High','Low')),all(site_map$treatment==as.integer(site_map$pah_group=='High')))
+high <- which(site_map$pah_group=='High'); low <- which(site_map$pah_group=='Low')
+print(site_map)
+input <- file.path(production,'all_site_results.csv.gz')
+stopifnot(file.exists(input))
+input_hash <- tools::md5sum(input)
+out <- file.path(phase3,'05_PAH_contrasts','07.04',paste0(profile,'_',format(Sys.time(),'%Y%m%d_%H%M%S')))
+stopifnot(!dir.exists(out));dir.create(out,recursive=TRUE)
+fwrite(site_map,file.path(out,'site_order_PAH.csv'))
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+self <- file.path(root,'scripts',c('07.04-site_aware_PAH_contrasts.Rmd','phase3_pah_helpers.R'))
+stopifnot(all(file.exists(self)))
+saveRDS(list(profile=profile,input=input_hash,production_manifest=manifest,accounting=accounting,site_map=site_map,code=tools::md5sum(self),historical=if(!is.null(historical_file))tools::md5sum(historical_file) else NULL),file.path(out,'manifest.rds'))
+```
+
+## Verify computations on known patterns, then import only required columns
+
+```{r verification}
+# Independent synthetic patterns in the actual site order.
+z <- matrix(20,4,6);z[1,high]<-75;z[2,high[1]]<-80;z[3,]<-40;z[4,low]<-75
+v <- pah_metrics(z,high)
+stopifnot(isTRUE(all.equal(v$delta_pp,c(55,20,0,-55))),
+  identical(v$permutation_p_abs,c(.1,1,1,.1)),
+  v$strict_separation[1],!v$strict_separation[2],!v$strict_separation[3],v$strict_separation[4],
+  v$loo_min_abs_pp[2]==0,!v$loo_direction_stable[2],v$loo_direction_stable[1])
+cols <- c('chr','start','end','strand','p','q_global','status','observed_range_pp',paste0('S',1:6,'_mean_pp'),paste0('S',1:6,'_weighted_pp'),paste0('S',1:6,'_n'))
+# Smoke reads just the first 2,000 rows; no genome-wide quantities inferred.
+a <- fread(input,select=cols,nrows=if(profile=='smoke')2000L else Inf)
+stopifnot(all(cols %in% names(a)),nrow(a)>0,!anyNA(a[,.(chr,start,end,strand)]),!anyDuplicated(a[,.(chr,start,end,strand)]),all(a$status %in% c('ok','invariant_boundary')),all(is.finite(a$p)),all(a$p>=0&a$p<=1),all(is.finite(a$q_global)),all(a$q_global>=0&a$q_global<=1))
+for(i in 1:6) {
+  stopifnot(all(a[[paste0('S',i,'_n')]] %in% 3:4))
+  for(s in c('_mean_pp','_weighted_pp')) { y<-a[[paste0('S',i,s)]];stopifnot(all(is.finite(y)),all(y>=0&y<=100)) }
+}
+if (profile == "production") {
+
+  # Preserve strict statistical and locus-accounting checks
+  stopifnot(
+    "Eligible locus count mismatch" =
+      nrow(a) == accounting$eligible,
+
+    "Global BH adjustment mismatch" =
+      isTRUE(all.equal(
+        a$q_global,
+        p.adjust(a$p, "BH", n = nrow(a)),
+        tolerance = 1e-9
+      ))
+  )
+
+  old <- fread(
+    file.path(production, "production_summary.csv")
+  )
+
+  stopifnot(
+    "Production locus count mismatch" =
+      old$eligible == nrow(a),
+
+    "Production valid result count mismatch" =
+      old$valid == sum(is.finite(a$p)),
+
+    "Unexpected model failures" =
+      old$failed == sum(!is.finite(a$p)),
+
+    "FDR 0.01 count mismatch" =
+      old$FDR01 == sum(a$q_global <= 0.01),
+
+    "FDR 0.05 count mismatch" =
+      old$FDR05 == sum(a$q_global <= 0.05)
+  )
+
+  # Independently reconstruct observed site ranges
+  mean_cols <- paste0("S", 1:6, "_mean_pp")
+
+  site_max <- do.call(
+    pmax,
+    as.list(a[, ..mean_cols])
+  )
+
+  site_min <- do.call(
+    pmin,
+    as.list(a[, ..mean_cols])
+  )
+
+  reconstructed_range <- site_max - site_min
+
+  tol <- 1e-8
+
+  stopifnot(
+    "Reconstructed methylation ranges differ" =
+      all(
+        abs(reconstructed_range -
+              a$observed_range_pp) <= tol
+      )
+  )
+
+  # Allow numerical uncertainty only at descriptive
+  # effect-size threshold boundaries
+
+  threshold_audit <- rbindlist(
+    lapply(c(25, 55), function(t) {
+
+      expected <- if (t == 25) {
+        old$range25
+      } else {
+        old$range55
+      }
+
+      x <- a$observed_range_pp
+
+      data.table(
+        threshold_pp = t,
+        expected = expected,
+        imported = sum(x >= t),
+        definitely_above = sum(x > t + tol),
+        boundary_loci = sum(abs(x - t) <= tol),
+        possible_total = sum(x >= t - tol)
+      )
+    })
+  )
+
+  threshold_audit[, difference := imported - expected]
+
+  threshold_audit[, pass :=
+    expected >= definitely_above &
+    expected <= possible_total
+  ]
+
+  print(threshold_audit)
+
+  fwrite(
+    threshold_audit,
+    file.path(out, "threshold_precision_audit.csv")
+  )
+
+  stopifnot(
+    "Effect threshold discrepancy exceeds numerical tolerance" =
+      all(threshold_audit$pass)
+  )
+
+  if (any(threshold_audit$difference != 0)) {
+    warning(
+      paste(
+        "Descriptive threshold counts differ after CSV import.",
+        "Differences are compatible with numerical boundary",
+        "precision. See threshold_precision_audit.csv."
+      )
+    )
+  }
+
+  message(
+    "PASS: production accounting, statistical results, ",
+    "site ranges and threshold precision verified."
+  )
+}
+```
+
+## Genome-wide equal-site contrast and exact label reference
+
+```{r contrasts}
+# Work in blocks to bound the temporary matrices; no DSS refit.
+blocks <- split(seq_len(nrow(a)),ceiling(seq_len(nrow(a))/50000L))
+perms <- combn(6,3)
+abs_totals <- numeric(ncol(perms)); sq_totals <- abs_totals
+parts <- vector('list',length(blocks))
+for(b in seq_along(blocks)) {
+ i <- blocks[[b]]
+ x <- as.matrix(a[i,paste0('S',1:6,'_mean_pp'),with=FALSE])
+ w <- as.matrix(a[i,paste0('S',1:6,'_weighted_pp'),with=FALSE])
+ m <- pah_metrics(x,high)
+ stopifnot(max(abs(m$site_range_pp-a$observed_range_pp[i]))<1e-8)
+ d <- permutation_effects(x,perms)
+ abs_totals <- abs_totals+colSums(abs(d));sq_totals<-sq_totals+colSums(d^2)
+ m[,weighted_delta_pp:=rowMeans(w[,high,drop=FALSE])-rowMeans(w[,low,drop=FALSE])]
+ m[,weighting_shift_pp:=weighted_delta_pp-delta_pp]
+ parts[[b]] <- m
+}
+m <- rbindlist(parts);rm(parts)
+stopifnot(nrow(m)==nrow(a))
+setnames(a,c('p','q_global','status'),c('site_omnibus_p','site_omnibus_q','site_model_status'))
+res <- cbind(a,m)
+# Predefined descriptive thresholds, not significance criteria.
+res[,`:=`(abs_delta25=abs(delta_pp)>=25,abs_delta55=abs(delta_pp)>=55,site_FDR05=site_omnibus_q<=.05)]
+res[,candidate_pattern:=fcase(abs(delta_pp)>=25 & strict_separation & loo_direction_stable,'separated_class_pattern',abs(delta_pp)>=25 & loo_direction_stable,'overlapping_class_pattern',abs(delta_pp)>=25,'site_influence_flag',site_range_pp>=55,'large_site_range_only',default='other')]
+# All 20 assignments use the same full methylome, preserving cross-locus dependence.
+global <- data.table(assignment=seq_len(ncol(perms)),high_sites=apply(perms,2,function(k)paste(site_map$site_id[k],collapse=';')),actual=apply(perms,2,function(k)setequal(k,high)),mean_abs_delta_pp=abs_totals/nrow(res),rms_delta_pp=sqrt(sq_totals/nrow(res)))
+stopifnot(sum(global$actual)==1L)
+global[,reference_p_mean_abs:=mean(mean_abs_delta_pp>=mean_abs_delta_pp[actual]-1e-10)]
+global[,reference_p_rms:=mean(rms_delta_pp>=rms_delta_pp[actual]-1e-10)]
+fwrite(global,file.path(out,'global_label_reference.csv'))
+print(global[actual==TRUE])
+```
+
+## Summaries and exploratory candidate exports
+
+```{r outputs}
+summary <- res[,.(eligible=.N,delta25=sum(abs_delta25),delta55=sum(abs_delta55),high_hyper25=sum(delta_pp>=25),high_hypo25=sum(delta_pp<=-25),separated25=sum(abs_delta25&strict_separation),separated55=sum(abs_delta55&strict_separation),stable25=sum(abs_delta25&loo_direction_stable),stable55=sum(abs_delta55&loo_direction_stable),loo_all25=sum(loo_min_abs_pp>=25&loo_direction_stable),loo_all55=sum(loo_min_abs_pp>=55&loo_direction_stable),extreme_reference=sum(permutation_p_abs<=.1+1e-10),site_FDR05=sum(site_FDR05),site_FDR05_and_delta25=sum(site_FDR05&abs_delta25))]
+print(summary);fwrite(summary,file.path(out,'PAH_summary.csv'))
+fwrite(res[,.(loci=.N),by=.(candidate_pattern)],file.path(out,'pattern_summary.csv'))
+fwrite(res[,.(loci=.N),by=.(permutation_p_abs)][order(permutation_p_abs)],file.path(out,'permutation_reference_counts.csv'))
+fwrite(res[,.(quantile=c(0,.01,.05,.25,.5,.75,.95,.99,1),delta_pp=as.numeric(quantile(delta_pp,c(0,.01,.05,.25,.5,.75,.95,.99,1))),abs_delta_pp=as.numeric(quantile(abs(delta_pp),c(0,.01,.05,.25,.5,.75,.95,.99,1))))],file.path(out,'effect_quantiles.csv'))
+# Retain all 25 pp PAH effects, all 55 pp site ranges and all supplementary site discoveries.
+candidates <- res[abs_delta25 | site_range_pp>=55 | site_FDR05]
+fwrite(candidates,file.path(out,'exploratory_candidates.csv.gz'))
+fwrite(
+  res[site_FDR05 == TRUE],
+  file.path(out, "site_DML_PAH_profile.csv")
+)
+fwrite(res,file.path(out,'all_PAH_results.csv.gz'))
+# Explicit historical join: no inferred coordinates or reference conversion.
+if(!is.null(historical_file)) {
+ hist <- fread(historical_file); keys<-c('chr','start','end','strand')
+ stopifnot(all(keys %in% names(hist)),!anyNA(hist[,..keys]),!anyDuplicated(hist[,..keys]))
+ hist <- hist[,..keys];hist[,historical_id:=seq_len(.N)]
+ h <- merge(hist,res,by=keys,all.x=TRUE,sort=FALSE);h[,eligible_C5_R3:=!is.na(delta_pp)];setorder(h,historical_id)
+ fwrite(h,file.path(out,'historical_DML_PAH_profile.csv'))
+} else message('Historical coordinates not supplied; join deferred to 07.06 or rerun with explicit coordinate file.')
+p1 <- ggplot(res,aes(delta_pp))+geom_histogram(binwidth=2,boundary=0)+geom_vline(xintercept=c(-55,-25,25,55),linetype=2)+labs(x='High minus Low (percentage points)',y='CpG loci',title=paste('Equal-site PAH effects:',profile))+theme_minimal()
+ggsave(file.path(out,'PAH_effect_distribution.png'),p1,width=8,height=5,dpi=180)
+p2 <- ggplot(res,aes(abs(delta_pp),loo_min_abs_pp))+geom_bin2d(bins=50)+labs(x='Absolute full contrast (pp)',y='Minimum absolute leave-one-site-out contrast (pp)',title=paste('Site influence:',profile))+theme_minimal()
+ggsave(file.path(out,'PAH_site_influence.png'),p2,width=7,height=5,dpi=180)
+stopifnot(identical(input_hash,tools::md5sum(input)))
+writeLines(c('Completed',profile,'Exploratory site-label reference; no PAH significance calls.'),file.path(out,'COMPLETE.txt'))
+message('PASS: 07.04 ',profile,' complete: ',out)
+```

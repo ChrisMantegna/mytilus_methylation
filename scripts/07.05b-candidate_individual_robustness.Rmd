@@ -1,0 +1,55 @@
+---
+title: "07.05b Candidate individual robustness"
+output: html_document
+---
+
+Candidate union comes from 07.05a, including optional historical coordinates. Omission contrasts are descriptive even if R3 eligibility is lost. Missing observations never become zero methylation.
+
+```{r setup}
+library(data.table)
+library(ggplot2)
+root <- normalizePath(getwd())
+while(!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {if(dirname(root)==root)stop('Project root not found');root<-dirname(root)}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+source(file.path(root,'scripts','phase3_pah_helpers.R'))
+source(file.path(root,'scripts','phase3_robustness_helpers.R'))
+profile <- 'production' # change to production after verification
+pah_dir <- NULL # explicit completed 07.04 production directory if multiple exist
+ctx <- init05(profile,pah_dir)
+stopifnot(identical(names(site_indices),levels(ctx$site)))
+a_dir<-NULL # choose explicit completed 07.05a directory if multiple
+adir<-find_a05(ctx,profile,a_dir)
+out<-file.path(ctx$phase3,'06_robustness','07.05b',paste0(profile,'_',format(Sys.time(),'%Y%m%d_%H%M%S')));stopifnot(!dir.exists(out));dir.create(out,recursive=TRUE)
+cand<-readRDS(file.path(adir,'candidate_universe.rds'));matches<-readRDS(file.path(adir,'candidate_branch_matches.rds'))
+raw<-readRDS(file.path(adir,'candidate_counts_s2.rds'));stopifnot(nrow(raw)>0);check_keys05(raw)
+raw<-merge(raw,cand[,c(keys05,'candidate_id'),with=FALSE],by=keys05,sort=FALSE)
+# Primary-eligible candidates only for omission; historical/ineligible tracked separately.
+ids<-matches[branch=='C5_R3'&eligibility=='eligible',candidate_id];q<-raw[candidate_id %in% ids];stopifnot(nrow(q)==length(ids),nrow(q)>0)
+new_rds05(list(profile=profile,a=adir,source=ctx$source,code=tools::md5sum(file.path(root,'scripts',c('07.05b-candidate_individual_robustness.Rmd','phase3_robustness_helpers.R')))),file.path(out,'manifest.rds'))
+```
+
+```{r influence}
+x<-get_matrices(q);d<-x$d;m<-x$m;v<-metrics05(q[,..keys05],d,m,ctx$high);v[,candidate_id:=q$candidate_id]
+base<-matches[branch=='C5_R3'&eligibility=='eligible'];j<-match(v$candidate_id,base$candidate_id);stopifnot(!anyNA(j),max(abs(v$delta_pp-base$delta_pp[j]))<=tol05)
+lo<-setdiff(1:6,ctx$high);full<-v$delta_pp
+ns<-do.call(cbind,lapply(site_indices,function(j)rowSums(!is.na(d[,j,drop=FALSE]))));stopifnot(all(ns>=3))
+omit<-matrix(NA_real_,nrow(q),24);elig<-matrix(NA,nrow(q),24)
+for(i in 1:24){dd<-d;mm<-m;dd[,i]<-NA_real_;mm[,i]<-NA_real_;a<-means05(dd,mm);ok<-!is.na(d[,i]);omit[ok,i]<-rowMeans(a$x[ok,ctx$high,drop=FALSE])-rowMeans(a$x[ok,lo,drop=FALSE]);elig[ok,i]<-ns[ok,as.integer(ctx$site[i])]-1>=3}
+# Missing individuals have no omission experiment; exclude them from summaries.
+v[,`:=`(represented=rowSums(!is.na(d)),min_depth=apply(d,1,min,na.rm=TRUE),median_depth=apply(d,1,median,na.rm=TRUE),max_depth=apply(d,1,max,na.rm=TRUE),above100=rowSums(d>100,na.rm=TRUE),max_individual_shift_pp=apply(abs(omit-full),1,max,na.rm=TRUE),min_individual_omit_abs_pp=apply(abs(omit),1,min,na.rm=TRUE),individual_direction_stable=rowSums(sg05(omit)*sg05(full)<=0,na.rm=TRUE)==0&sg05(full)!=0,omissions_preserving_R3=rowSums(elig,na.rm=TRUE),weighting_shift_pp=weighted_delta_pp-delta_pp)]
+v[,individual_robust25:=ge05(min_individual_omit_abs_pp,25)&individual_direction_stable]
+# Individual records include original counts, methylation percentages and omitted effect.
+long<-rbindlist(lapply(1:24,function(i)data.table(candidate_id=q$candidate_id,sample_code=metadata$sample_code[i],site_name=metadata$site_name[i],pah_group=metadata$pah_group[i],depth=d[,i],methylated=m[,i],unmethylated=d[,i]-m[,i],methylation_pp=x$p[,i],omit_delta_pp=omit[,i],omit_retains_R3=elig[,i])))
+site_stats<-rbindlist(lapply(seq_along(site_indices),function(i){j<-site_indices[[i]];p<-x$p[,j,drop=FALSE];data.table(candidate_id=q$candidate_id,site_name=names(site_indices)[i],n=rowSums(!is.na(p)),mean_pp=rowMeans(p,na.rm=TRUE),sd_pp=apply(p,1,sd,na.rm=TRUE),range_pp=apply(p,1,function(z)diff(range(z,na.rm=TRUE))),coverage=rowSums(d[,j,drop=FALSE],na.rm=TRUE))}))
+new_rds05(v,file.path(out,'individual_robustness.rds'));fwrite(v,file.path(out,'individual_robustness.csv'));fwrite(long,file.path(out,'individual_counts_and_omissions.csv.gz'));fwrite(site_stats,file.path(out,'candidate_site_variability.csv.gz'))
+# Include absent/ineligible historical candidates in status report, not as negative findings.
+status<-merge(cand[,c(keys05,'candidate_id','historical'),with=FALSE],v[,.(candidate_id,represented)],by='candidate_id',all.x=TRUE);status[,status:=ifelse(!is.na(represented),'evaluated',if(profile=='production')'not_primary_eligible'else'not_observed_in_smoke')];fwrite(status,file.path(out,'candidate_accounting.csv'))
+```
+
+```{r summaries}
+v[,population:=fcase(robust25&strict_separation,'site_robust_separated',robust25,'site_robust_overlapping',delta25,'other_delta25',range55,'large_range_only',default='other')]
+s<-v[,.(loci=.N,higher=sum(delta_pp>0),lower=sum(delta_pp<0),individual_stable=sum(individual_direction_stable),individual_robust25=sum(individual_robust25),median_max_shift=median(max_individual_shift_pp),p95_max_shift=qstat(max_individual_shift_pp,.95),median_abs_weighting_shift=median(abs(weighting_shift_pp)),any_above100=sum(above100>0)),by=population];print(s);fwrite(s,file.path(out,'individual_robustness_summary.csv'))
+p<-ggplot(v,aes(abs(delta_pp),min_individual_omit_abs_pp,color=population))+geom_point(alpha=.35,size=.7)+geom_abline(slope=1,intercept=0)+geom_hline(yintercept=25,linetype=2)+theme_minimal()+labs(x='Full absolute PAH effect (pp)',y='Minimum absolute individual omission effect (pp)');ggsave(file.path(out,'individual_influence.png'),p,width=8,height=5,dpi=180)
+writeLines(c('Completed',profile),file.path(out,'COMPLETE.txt'));writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+```

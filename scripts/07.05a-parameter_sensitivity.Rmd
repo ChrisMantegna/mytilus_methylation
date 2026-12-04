@@ -1,0 +1,83 @@
+---
+title: "07.05a Genome-wide parameter sensitivity"
+output: html_document
+---
+
+Smoke scans a bounded database prefix, not a representative panel. Production checks exact eligible counts. No model refitting in this notebook. Intermediate binary files preserve precision.
+
+```{r setup}
+library(data.table)
+library(ggplot2)
+root <- normalizePath(getwd())
+while(!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {if(dirname(root)==root)stop('Project root not found');root<-dirname(root)}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+source(file.path(root,'scripts','phase3_pah_helpers.R'))
+source(file.path(root,'scripts','phase3_robustness_helpers.R'))
+profile <- 'production' # change to production after verification
+pah_dir <- NULL # explicit completed 07.04 production directory if multiple exist
+ctx <- init05(profile,pah_dir)
+stopifnot(identical(names(site_indices),levels(ctx$site)))
+historical_file <- NULL # optional chr,start,end,strand; same reference and convention
+out <- file.path(ctx$phase3,'06_robustness','07.05a',paste0(profile,'_',format(Sys.time(),'%Y%m%d_%H%M%S')))
+stopifnot(!dir.exists(out));dir.create(out,recursive=TRUE)
+primary <- fread(file.path(ctx$pah,'all_PAH_results.csv.gz'),select=c(keys05,'delta_pp','site_range_pp','strict_separation','loo_min_abs_pp','loo_direction_stable','site_FDR05','site_omnibus_p','site_omnibus_q','weighted_delta_pp'))
+check_keys05(primary);stopifnot(nrow(primary)==1207640,all(is.finite(primary$delta_pp)))
+primary[,`:=`(delta25=ge05(abs(delta_pp),25),robust25=ge05(loo_min_abs_pp,25)&loo_direction_stable,range55=ge05(site_range_pp,55))]
+cand <- copy(primary[delta25|range55|site_FDR05]);cand[,historical:=FALSE]
+if(!is.null(historical_file)) {h<-fread(historical_file);check_keys05(h);h<-h[,..keys05];cand<-merge(cand,h[,historical_input:=TRUE],by=keys05,all=TRUE,sort=FALSE);cand[,historical:=!is.na(historical_input)];cand[,historical_input:=NULL]}
+check_keys05(cand);cand[,candidate_id:=seq_len(.N)]
+# For smoke, choose actual candidates occurring in the first primary database prefix during scan;
+# all candidate keys remain available, but absent smoke keys are not called ineligible.
+new_rds05(cand,file.path(out,'candidate_universe.rds'))
+fwrite(cand,file.path(out,'candidate_universe.csv'))
+fwrite(primary[,.(eligible=.N,delta25=sum(delta25),separated25=sum(delta25&strict_separation),robust25=sum(robust25),intersection=sum(delta25&strict_separation&robust25),robust_higher=sum(robust25&delta_pp>0),robust_lower=sum(robust25&delta_pp<0),range55=sum(range55))],file.path(out,'primary_candidate_overlap.csv'))
+new_rds05(list(profile=profile,source=ctx$source,site_map=ctx$site_map,db=fingerprint(paths),historical=if(is.null(historical_file))NULL else tools::md5sum(historical_file),code=tools::md5sum(file.path(root,'scripts',c('07.05a-parameter_sensitivity.Rmd','phase3_robustness_helpers.R','phase3_pah_helpers.R')))),file.path(out,'manifest.rds'))
+```
+
+```{r scan}
+plan <- data.table(s=c(1,2,2,2,3,4),r=c(3,2,3,4,3,3),branch=c('C3_R3','C5_R2','C5_R3','C5_R4','C10_R3','C5_R3_max100'),expected=c(5266573,3705951,1207640,312019,179176,1198016))
+# Each database scanned once. Each scenario writes bounded intermediate chunks.
+for(s in unique(plan$s)) {
+ rows <- which(plan$s==s); raw_parts<-list(); r4_parts<-list(); branch_parts<-setNames(lapply(rows,function(i)list()),plan$branch[rows])
+ scan05(s,limit=if(profile=='smoke')50000 else Inf,FUN=function(q,d,m,ns,b){
+  hits<-cand[q,on=keys05,which=TRUE];hit<-which(!is.na(hits))
+  if(length(hit)) raw_parts[[length(raw_parts)+1L]] <<- raw05(q[hit],d[hit,,drop=FALSE],m[hit,,drop=FALSE])
+  for(i in rows){br<-plan$branch[i];j<-which(apply(ns,1,min)>=plan$r[i]);if(!length(j))next
+   v<-metrics05(q[j],d[j,,drop=FALSE],m[j,,drop=FALSE],ctx$high)
+   # Compact branch outputs, no duplicated individual counts except R4 model input.
+   branch_parts[[br]][[length(branch_parts[[br]])+1L]] <<- v
+   if(br=='C5_R4')r4_parts[[length(r4_parts)+1L]] <<- raw05(q[j],d[j,,drop=FALSE],m[j,,drop=FALSE])
+  }
+ })
+ raw<-rbindlist(raw_parts);if(nrow(raw))check_keys05(raw)
+ new_rds05(raw,file.path(out,paste0('candidate_counts_s',s,'.rds')))
+ if(s==2){r4<-rbindlist(r4_parts);stopifnot(nrow(r4)>0);check_keys05(r4);new_rds05(r4,file.path(out,'C5_R4_counts.rds'));rm(r4,r4_parts)}
+ for(i in rows){br<-plan$branch[i];v<-rbindlist(branch_parts[[br]]);stopifnot(nrow(v)>0);check_keys05(v);if(profile=='production')stopifnot(nrow(v)==plan$expected[i]);new_rds05(v,file.path(out,paste0(br,'.rds')));branch_parts[[br]]<-NULL;rm(v)}
+ rm(raw,raw_parts,branch_parts);gc()
+}
+```
+
+```{r compare}
+# The primary rescanned results must match the imported primary coordinates and continuous effects.
+ref<-readRDS(file.path(out,'C5_R3.rds'));j<-primary[ref,on=keys05,which=TRUE];stopifnot(!anyNA(j),max(abs(primary$delta_pp[j]-ref$delta_pp))<=tol05,max(abs(primary$site_range_pp[j]-ref$site_range_pp))<=tol05)
+if(profile=='production')stopifnot(nrow(ref)==nrow(primary))
+# Matched comparisons; eligibility and changes reported separately. Smoke cannot establish loss/new eligibility.
+base<-ref[,c(keys05,'delta_pp','strict_separation','robust25','delta25'),with=FALSE];setnames(base,setdiff(names(base),keys05),paste0('primary_',setdiff(names(base),keys05)))
+summaries<-list();candidate_matches<-list()
+for(br in plan$branch){v<-readRDS(file.path(out,paste0(br,'.rds')));j<-base[v,on=keys05,which=TRUE];ok<-!is.na(j);x<-v$delta_pp[ok];y<-base$primary_delta_pp[j[ok]]
+ summaries[[br]]<-data.table(branch=br,eligible=nrow(v),matched=sum(ok),primary_only=if(profile=='production')nrow(base)-sum(ok) else NA_integer_,branch_only=if(profile=='production')sum(!ok) else NA_integer_,mean_abs_shift=mean(abs(x-y)),p95_abs_shift=qstat(abs(x-y),.95),spearman=if(length(x)>1&&sd(x)>0&&sd(y)>0)cor(x,y,method='spearman')else NA_real_,direction_reversals=sum(sg05(x)*sg05(y)<0),delta25=sum(v$delta25),separated25=sum(v$delta25&v$strict_separation),robust25=sum(v$robust25),intersection=sum(v$delta25&v$strict_separation&v$robust25),robust_higher=sum(v$robust25&v$delta_pp>0),robust_lower=sum(v$robust25&v$delta_pp<0))
+ z<-merge(cand[,c(keys05,'candidate_id'),with=FALSE],v,by=keys05,all.x=TRUE,sort=FALSE);z[,`:=`(branch=br,eligibility=ifelse(!is.na(delta_pp),'eligible',if(profile=='production')'ineligible' else 'not_observed_in_smoke'))];candidate_matches[[br]]<-z;rm(v,z);gc()
+}
+s<-rbindlist(summaries);print(s);fwrite(s,file.path(out,'branch_sensitivity.csv'))
+z<-rbindlist(candidate_matches);new_rds05(z,file.path(out,'candidate_branch_matches.rds'));fwrite(z,file.path(out,'candidate_branch_matches.csv.gz'))
+fwrite(z[,.(n=.N,eligible=sum(eligibility=='eligible'),retains25=sum(delta25,na.rm=TRUE),retains_separation=sum(delta25&strict_separation,na.rm=TRUE),retains_robust25=sum(robust25,na.rm=TRUE)),by=branch],file.path(out,'candidate_branch_summary.csv'))
+# Track overlapping priority sets separately, not additive scores.
+flags<-cand[,.(candidate_id,primary_delta=delta_pp,primary_25=delta25,primary_separated=delta25&strict_separation,primary_robust=robust25,primary_intersection=delta25&strict_separation&robust25,primary_range_only=range55&!delta25,primary_DML=site_FDR05,historical)]
+priority<-rbindlist(lapply(setdiff(names(flags),c('candidate_id','primary_delta')),function(flag){ids<-flags$candidate_id[which(flags[[flag]]==TRUE)];data.table(candidate_id=ids,population=rep(flag,length(ids)))}))
+zz<-merge(z,priority,by='candidate_id',allow.cartesian=TRUE);zz<-merge(zz,flags[,.(candidate_id,primary_delta)],by='candidate_id')
+fwrite(zz[,.(total=.N,eligible=sum(eligibility=='eligible'),retains25=sum(delta25,na.rm=TRUE),retains_separation=sum(delta25&strict_separation,na.rm=TRUE),retains_robust25=sum(robust25,na.rm=TRUE),direction_reversed=sum(sg05(delta_pp)*sg05(primary_delta)<0,na.rm=TRUE),median_abs_shift=qstat(abs(delta_pp-primary_delta),.5),p95_abs_shift=qstat(abs(delta_pp-primary_delta),.95)),by=.(population,branch)],file.path(out,'priority_population_sensitivity.csv'))
+# Equal-individual means must be identical when only representation eligibility changes.
+if(profile=='production') {for(br in c('C5_R2','C5_R4')) {v<-readRDS(file.path(out,paste0(br,'.rds')));j<-base[v,on=keys05,which=TRUE];ok<-!is.na(j);stopifnot(max(abs(v$delta_pp[ok]-base$primary_delta_pp[j[ok]]))<=tol05);rm(v)}}
+stopifnot(identical(ctx$source,tools::md5sum(file.path(ctx$pah,'all_PAH_results.csv.gz'))));writeLines(c('Completed',profile),file.path(out,'COMPLETE.txt'));writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+```

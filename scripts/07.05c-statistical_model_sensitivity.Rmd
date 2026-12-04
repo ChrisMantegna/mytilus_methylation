@@ -1,0 +1,65 @@
+---
+title: "07.05c DSS and edgeR matched-family sensitivity"
+output: html_document
+---
+
+Six-site omnibus only. Full R4 family, same coordinates and counts. edgeR moderation is estimated jointly across the entire non-invariant family; do not fit independent chunks. This is a sensitivity analysis, not a new primary method or PAH test.
+
+```{r setup}
+library(data.table)
+library(ggplot2)
+root <- normalizePath(getwd())
+while(!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))) {if(dirname(root)==root)stop('Project root not found');root<-dirname(root)}
+source(file.path(root,'scripts','phase3_validate_inputs.R'))
+source(file.path(root,'scripts','phase3_hierarchical_helpers.R'))
+source(file.path(root,'scripts','phase3_pah_helpers.R'))
+source(file.path(root,'scripts','phase3_robustness_helpers.R'))
+profile <- 'production' # change to production after verification
+pah_dir <- NULL # explicit completed 07.04 production directory if multiple exist
+ctx <- init05(profile,pah_dir)
+stopifnot(identical(names(site_indices),levels(ctx$site)))
+a_dir<-NULL
+adir<-find_a05(ctx,profile,a_dir)
+out<-file.path(ctx$phase3,'06_robustness','07.05c',paste0(profile,'_',format(Sys.time(),'%Y%m%d_%H%M%S')));stopifnot(!dir.exists(out));dir.create(out,recursive=TRUE)
+stopifnot(as.character(packageVersion('DSS'))=='2.58.0',as.character(packageVersion('edgeR'))=='4.8.2')
+source(file.path(root,'scripts','phase3_dss_calibration_helpers.R'))
+q<-readRDS(file.path(adir,'C5_R4_counts.rds'));check_keys05(q);if(profile=='production')stopifnot(nrow(q)==312019)
+x<-get_matrices(q);stopifnot(!anyNA(x$d),all(x$d>=5));M<-x$m;N<-x$d;rm(x)
+orig<-fread(file.path(ctx$pah,'all_PAH_results.csv.gz'),select=c(keys05,'site_omnibus_p','site_omnibus_q','delta_pp','site_range_pp'));check_keys05(orig)
+j<-orig[q,on=keys05,which=TRUE];stopifnot(!anyNA(j));orig<-orig[j];stopifnot(nrow(orig)==nrow(q))
+# Same DSS model and exact measurements; verify raw p reuse on a deterministic random subset.
+set.seed(70503);ix<-sample.int(nrow(q),min(1000,nrow(q)))
+check<-fit_batch(M[ix,,drop=FALSE],N[ix,,drop=FALSE],ctx$site,seq_along(ix),'DSS_general');setorder(check,id)
+stopifnot(all(is.finite(check$p)),max(abs(check$p-orig$site_omnibus_p[ix]))<=1e-9)
+fwrite(data.table(n=length(ix),max_abs_p_error=max(abs(check$p-orig$site_omnibus_p[ix])),pass=TRUE),file.path(out,'DSS_reuse_verification.csv'))
+new_rds05(list(profile=profile,a=adir,source=ctx$source,code=tools::md5sum(file.path(root,'scripts',c('07.05c-statistical_model_sensitivity.Rmd','phase3_dss_calibration_helpers.R'))),versions=c(DSS=as.character(packageVersion('DSS')),edgeR=as.character(packageVersion('edgeR')))),file.path(out,'manifest.rds'))
+```
+
+```{r edgeR}
+# Use same paired-count model as 07.03b, one fit to entire R4 non-invariant family.
+# Requires substantial RAM. Do not split moderation across batches to work around RAM.
+invariant<-rowSums(M)==0|rowSums(N-M)==0;keep<-which(!invariant);stopifnot(length(keep)>=20)
+X<-model.matrix(~site,data.frame(site=ctx$site));dx<-edgeR::modelMatrixMeth(X)
+stopifnot(nrow(dx)==48,ncol(dx)==30,qr(dx)$rank==30)
+counts<-matrix(0,length(keep),48);counts[,seq(1,48,2)]<-M[keep,,drop=FALSE];counts[,seq(2,48,2)]<-N[keep,,drop=FALSE]-M[keep,,drop=FALSE]
+rm(M,N,q);gc()
+y<-edgeR::DGEList(counts=counts,lib.size=rep(1,48));rm(counts);gc()
+y<-edgeR::estimateDisp(y,dx,robust=TRUE)
+f<-edgeR::glmQLFit(y,dx,robust=TRUE)
+test<-edgeR::glmQLFTest(f,coef=26:30)
+stopifnot(nrow(test$table)==length(keep));p<-rep(1,nrow(orig));p[keep]<-test$table$PValue
+p[!is.finite(p)|p<0|p>1]<-NA_real_
+orig[,`:=`(edgeR_p=p,edgeR_status=ifelse(invariant,'invariant_boundary',ifelse(is.finite(p),'ok','nonfinite')),DSS_R4_q=p.adjust(site_omnibus_p,'BH',n=.N),edgeR_R4_q=p.adjust(p,'BH',n=.N))]
+new_rds05(orig,file.path(out,'matched_model_results.rds'));fwrite(orig,file.path(out,'matched_model_results.csv.gz'))
+rm(y,f,test);gc()
+```
+
+```{r compare}
+summary<-rbindlist(lapply(c(.01,.05),function(t){a<-orig$DSS_R4_q<=t;b<-is.finite(orig$edgeR_R4_q)&orig$edgeR_R4_q<=t;data.table(threshold=t,family=nrow(orig),DSS=sum(a),edgeR=sum(b),both=sum(a&b),DSS_only=sum(a&!b&is.finite(orig$edgeR_p)),edgeR_only=sum(!a&b),edgeR_failed=sum(!is.finite(orig$edgeR_p)),DSS_primary_family=sum(orig$site_omnibus_q<=t))}))
+print(summary);fwrite(summary,file.path(out,'matched_model_summary.csv'));fwrite(orig[,.(n=.N),by=edgeR_status],file.path(out,'edgeR_fit_status.csv'))
+fwrite(orig[DSS_R4_q<=.05|(!is.na(edgeR_R4_q)&edgeR_R4_q<=.05)],file.path(out,'R4_model_discoveries.csv'))
+cand<-readRDS(file.path(adir,'candidate_universe.rds'));z<-merge(cand[,c(keys05,'candidate_id'),with=FALSE],orig,by=keys05,all.x=TRUE);z[,R4_status:=ifelse(is.na(site_omnibus_p),if(profile=='production')'ineligible'else'not_observed_in_smoke',edgeR_status)];fwrite(z,file.path(out,'candidate_model_comparison.csv.gz'))
+# QQ-like cross-model plot, descriptive, not independent validation.
+z<-orig[is.finite(edgeR_p)&site_omnibus_p<1&edgeR_p<1];p<-ggplot(z,aes(-log10(pmax(site_omnibus_p,1e-300)),-log10(pmax(edgeR_p,1e-300))))+geom_bin2d(bins=70)+geom_abline(slope=1,intercept=0)+theme_minimal()+labs(x='DSS -log10(p)',y='edgeR -log10(p)');ggsave(file.path(out,'matched_model_pvalues.png'),p,width=7,height=5,dpi=180)
+writeLines(c('Completed',profile),file.path(out,'COMPLETE.txt'));writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'))
+```

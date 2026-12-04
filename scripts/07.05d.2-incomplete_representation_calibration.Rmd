@@ -1,0 +1,102 @@
+---
+title: "07.05d.2 — Incomplete-representation and branch calibration"
+output: html_document
+---
+
+Pilot only, six-site omnibus. Calibrate the DSS extension to new branches and test a proposed pattern-specific edgeR QL implementation. No genome-wide R3 edgeR fitting in this notebook. Exact missingness patterns are separate moderation families, not arbitrary computational batches. A favorable result is not sufficient to authorize production: rare patterns, calibration at very small p-values, and actual family-size sensitivity remain outstanding.
+
+```{r setup}
+library(data.table)
+root<-normalizePath(getwd());while(!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))){if(dirname(root)==root)stop('Project root not found');root<-dirname(root)}
+for(f in c('phase3_validate_inputs.R','phase3_hierarchical_helpers.R','phase3_pah_helpers.R','phase3_robustness_helpers.R','phase3_inferential_helpers.R'))source(file.path(root,'scripts',f))
+profile<-'production' # change to 'production' for full pilot (NOT genome-wide edgeR)
+stopifnot(profile %in% c('smoke','production'))
+pah_dir<-NULL;d1_dir<-NULL
+ctx<-init05(profile,pah_dir)
+stopifnot(identical(names(site_indices),levels(ctx$site)),as.character(packageVersion('DSS'))=='2.58.0',as.character(packageVersion('bsseq'))=='1.46.0',as.character(packageVersion('edgeR'))=='4.8.2')
+if(is.null(d1_dir)){d1_dir<-list.dirs(file.path(ctx$phase3,'06_robustness','07.05d.1'),recursive=FALSE);d1_dir<-d1_dir[startsWith(basename(d1_dir),'production_')&file.exists(file.path(d1_dir,'COMPLETE.txt'))];stopifnot(length(d1_dir)==1L)}
+stopifnot(identical(readLines(file.path(d1_dir,'COMPLETE.txt'))[1:2],c('Completed','production')))
+dm<-readRDS(file.path(d1_dir,'manifest.rds'));stopifnot(dm$profile=='production',identical(dm$source,ctx$source),identical(dm$site,as.character(ctx$site)),fingerprints_match(as.data.table(dm$db),as.data.table(fingerprint(paths))),identical(dm$metadata,tools::md5sum(file.path(metadata_dir,'metadata_analysis.csv'))))
+cpfile<-file.path(ctx$phase3,'panel_checkpoint.rds');cp<-readRDS(cpfile)
+stopifnot(fingerprints_match(as.data.table(cp$signature$input),as.data.table(fingerprint(paths))),identical(names(cp$metadata),names(metadata)),all(vapply(names(metadata),function(nm)identical(cp$metadata[[nm]],metadata[[nm]]),logical(1))),identical(as.integer(scenarios$minimum_coverage),c(3L,5L,10L,5L)))
+# Retain original simulator source for provenance; sim_d below reproduces its grid with empirical mask sampling.
+source(file.path(root,'scripts','phase3_dss_calibration_helpers.R'))
+out<-file.path(ctx$phase3,'06_robustness','07.05d.2',paste0(profile,'_',format(Sys.time(),'%Y%m%d_%H%M%S')));stopifnot(!dir.exists(out));dir.create(out,recursive=TRUE)
+nnull<-if(profile=='smoke')20L else 200L;nalt<-if(profile=='smoke')10L else 80L;reps<-if(profile=='smoke')1L else 3L
+max_masks<-if(profile=='smoke')1L else 8L # plus complete R4 reference
+new_rds05(list(profile=profile,d1=d1_dir,d1_manifest=tools::md5sum(file.path(d1_dir,'manifest.rds')),checkpoint=tools::md5sum(cpfile),source=ctx$source,seed=70542L,nnull=nnull,nalt=nalt,reps=reps,max_masks=max_masks,code=tools::md5sum(file.path(root,'scripts',c('07.05d.2-incomplete_representation_calibration.Rmd','phase3_inferential_helpers.R','phase3_dss_calibration_helpers.R'))),versions=sapply(c('DSS','bsseq','edgeR','data.table'),function(x)as.character(packageVersion(x)))),file.path(out,'manifest.rds'))
+set.seed(70542)
+```
+
+## Simulate fixed coverage and observed masks
+
+Use the same beta-binomial generator and condition grid as the earlier calibration, with independent individual draws and no site-level random effects. Coverage and observation masks are fixed conditional on the sampled templates; missingness depending on latent methylation or genotype is not simulated. The artificial alternative is a six-site effect, not a PAH significance test.
+
+```{r simulation_functions}
+sim_d<-function(N,site,b){
+ stopifnot(nrow(N)>0)
+ # For a mixed family, sample each truth stratum with its empirical template
+ # mixture directly rather than force equal complete/incomplete sample sizes.
+ g<-CJ(center=c(.05,.2,.5,.8,.95),rho=c(0,.05,.2),effect_pp=c(0,25,55),pattern=c('coordinated','single_site'))
+ g<-g[(effect_pp==0&pattern=='coordinated')|(effect_pp>0&center-effect_pp/200>0&center+effect_pp/200<1)]
+ g<-g[rep(seq_len(nrow(g)),ifelse(g$effect_pp==0,nnull,nalt))];g[,`:=`(batch=b,id=seq_len(.N),template_row=sample.int(nrow(N),.N,replace=TRUE))]
+ D<-N[g$template_row,,drop=FALSE];M<-D*NA_real_
+ for(i in seq_len(nrow(g))){a<-g[i];mu<-rep(a$center,length(site));if(a$effect_pp>0)mu<-a$center+if(a$pattern=='coordinated')ifelse(as.integer(site)<=3,-1,1)*a$effect_pp/200 else ifelse(as.integer(site)==6,1,-1)*a$effect_pp/200
+  prob<-mu;if(a$rho>0){k<-(1-a$rho)/a$rho;prob<-rbeta(length(mu),mu*k,(1-mu)*k)}
+  ok<-!is.na(D[i,]);M[i,ok]<-rbinom(sum(ok),D[i,ok],prob[ok])
+ }
+ g[,mask:=mask_d(D)];list(M=M,N=D,truth=g)
+}
+record_d<-function(sim,experiment,method,k){
+ f<-tryCatch(if(method=='DSS')fit_dss_d(sim$M,sim$N,ctx$site,k)else fit_edge_mask_d(sim$M,sim$N,ctx$site),error=function(e)data.table(p=rep(NA_real_,nrow(sim$N)),status=paste('batch_failure',conditionMessage(e))))
+ stopifnot(nrow(f)==nrow(sim$truth));z<-cbind(copy(sim$truth),f);z[,`:=`(experiment=experiment,model=method)];z
+}
+```
+
+## DSS branch calibration
+
+```{r dss_branches}
+plan<-data.table(s=c(1L,2L,2L,2L,3L,4L),r=c(3L,2L,3L,4L,3L,3L),branch=c('C3_R3','C5_R2','C5_R3','C5_R4','C10_R3','C5_R3_max100'))
+results<-list()
+for(i in seq_len(nrow(plan))){s<-plan$s[i];r<-plan$r[i];br<-plan$branch[i];N<-get_matrices(cp$scans[[s]]$panels[[r-1L]])$d
+ stopifnot(all(N[!is.na(N)]>=scenarios$minimum_coverage[s]),all(vapply(site_indices,function(j)all(rowSums(!is.na(N[,j,drop=FALSE]))>=r),logical(1))))
+ for(b in seq_len(reps)){sim<-sim_d(N,ctx$site,b);results[[length(results)+1L]]<-record_d(sim,br,'DSS',scenarios$minimum_coverage[s])}
+ message('DSS calibration: ',br)
+}
+```
+
+## Exact observation-pattern edgeR calibration
+
+Select the most frequent incomplete patterns in the actual primary family that have at least 20 coverage templates in the verified panel. Add the complete pattern as a reference. This targeted pilot oversamples common masks; it is not a representative pooled R3 model. Pattern-specific fits borrow information only within their exact pattern. Both DSS and edgeR see the same simulated records.
+
+```{r edgeR_masks}
+N<-get_matrices(cp$scans[[2]]$panels[[2]])$d;pmask<-mask_d(N);fullmask<-as.integer(2^24-1)
+counts<-fread(file.path(d1_dir,'observation_mask_counts.csv'))[branch=='C5_R3'];stopifnot(sum(counts$n)==1207640,!anyDuplicated(counts$mask))
+counts<-merge(counts,data.table(mask=pmask)[,.(templates=.N),by=mask],by='mask',all.x=TRUE);counts[is.na(templates),templates:=0L];setorder(counts,-n,mask)
+selected<-head(counts[mask!=fullmask&templates>=20L,mask],max_masks);stopifnot(length(selected)>0,fullmask %in% counts$mask)
+counts[,selected:=mask %in% c(fullmask,selected)];fwrite(counts,file.path(out,'mask_coverage.csv'))
+for(mask in c(fullmask,selected)){
+ D<-N[pmask==mask,,drop=FALSE];stopifnot(nrow(D)>=20L);exp<-paste0('mask_',mask)
+ for(b in seq_len(reps)){sim<-sim_d(D,ctx$site,b);results[[length(results)+1L]]<-record_d(sim,exp,'DSS',5L);results[[length(results)+1L]]<-record_d(sim,exp,'edgeR_mask_QL',5L)}
+ message('Pattern calibration: ',mask)
+}
+```
+
+## Summaries and decision gate
+
+The binomial upper-tail diagnostic is a screen for inflation, not a formal test of calibration. A zero observed FDP is not proof of FDR control. Assess failure, null strata and mixed-family FDP alongside detection. BH is calculated within each simulated experiment/model/replicate; no genome-wide R3 inference is implied.
+
+```{r summarize}
+z<-rbindlist(results);a<-cal_summary_d(z)
+fwrite(a$null,file.path(out,'null_calibration.csv'));fwrite(a$mix,file.path(out,'mixed_FDP.csv'));fwrite(a$power,file.path(out,'effect_detection.csv'));fwrite(z,file.path(out,'simulation_results.csv.gz'));new_rds05(z,file.path(out,'simulation_results.rds'))
+gate<-a$null[,.(null_strata=.N,flagged=sum(flag),null_failed=sum(failed)),by=.(experiment,model)]
+gate<-merge(gate,a$mix[,.(max_FDP01=max(FDP[threshold==.01]),max_FDP05=max(FDP[threshold==.05]),max_failed=max(failed),mean_detection01=mean(detection[threshold==.01]),mean_detection05=mean(detection[threshold==.05])),by=.(experiment,model)],by=c('experiment','model'))
+gate[,screen_pass:=profile=='production' & flagged==0L & null_failed==0L & max_failed==0L & max_FDP01<=.01 & max_FDP05<=.05]
+gate[,production_authorized:=FALSE];fwrite(gate,file.path(out,'calibration_gate.csv'));print(gate)
+fwrite(counts[,.(primary_family=sum(n),selected_family=sum(n[selected]),incomplete_family=sum(n[mask!=fullmask]),selected_incomplete=sum(n[selected&mask!=fullmask]),total_masks=.N,selected_masks=sum(selected))],file.path(out,'mask_support_summary.csv'))
+# Optional pooled BH across the selected pattern families, same replicate IDs.
+# This is a balanced synthetic mixture, NOT the genome-wide pattern prevalence.
+w<-copy(z[startsWith(experiment,'mask_')]);w[,q_pooled:=p.adjust(p,'BH',n=.N),by=.(model,batch)]
+pool<-rbindlist(lapply(c(.01,.05),function(t)w[,.(threshold=t,n=.N,failed=sum(!is.finite(p)),false=sum(q_pooled<=t&effect_pp==0,na.rm=TRUE),true=sum(q_pooled<=t&effect_pp>0,na.rm=TRUE),alternatives=sum(effect_pp>0)),by=.(model,batch)]));pool[,`:=`(FDP=false/pmax(1,false+true),detection=true/alternatives)];fwrite(pool,file.path(out,'selected_masks_pooled_FDP.csv'))
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'));writeLines(c('Completed',profile,'Calibration only; no R3 edgeR production authorized.'),file.path(out,'COMPLETE.txt'))
+```

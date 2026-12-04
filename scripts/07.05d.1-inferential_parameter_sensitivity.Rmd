@@ -1,0 +1,92 @@
+---
+title: "07.05d.1 — DSS inferential parameter sensitivity"
+output: html_document
+---
+
+Six-site omnibus sensitivity, not PAH inference. C5_R3 remains primary. Other branches are exploratory, especially C3 and R2 outside the earlier calibration. No change to earlier outputs. Run smoke then production. Each scenario is streamed; restart replays the input stream and skips verified batches. Use a different run_name to start over.
+
+```{r setup}
+library(data.table)
+root<-normalizePath(getwd());while(!file.exists(file.path(root,'00_metadata','metadata_analysis.csv'))){if(dirname(root)==root)stop('Project root not found');root<-dirname(root)}
+for(f in c('phase3_validate_inputs.R','phase3_hierarchical_helpers.R','phase3_pah_helpers.R','phase3_robustness_helpers.R','phase3_inferential_helpers.R'))source(file.path(root,'scripts',f))
+profile<-'production'
+stopifnot(profile %in% c('smoke','production'))
+run_name<-'v1'
+pah_dir<-NULL
+a_dir<-NULL # explicit 07.05a PRODUCTION directory if multiple
+ctx<-init05(profile,pah_dir);stopifnot(identical(names(site_indices),levels(ctx$site)),as.character(packageVersion('DSS'))=='2.58.0',as.character(packageVersion('bsseq'))=='1.46.0')
+adir<-find_a05(ctx,'production',a_dir)
+base<-fread(file.path(ctx$pah,'all_PAH_results.csv.gz'),select=c(keys05,'site_omnibus_p','site_omnibus_q'));check_keys05(base);stopifnot(nrow(base)==1207640,all(is.finite(base$site_omnibus_p)))
+setkeyv(base,keys05)
+plan<-data.table(s=c(1L,2L,2L,2L,3L,4L),r=c(3L,2L,3L,4L,3L,3L),branch=c('C3_R3','C5_R2','C5_R3','C5_R4','C10_R3','C5_R3_max100'),expected=c(5266573,3705951,1207640,312019,179176,1198016))
+stopifnot(identical(as.integer(scenarios$minimum_coverage),c(3L,5L,10L,5L)),identical(as.character(scenarios$policy),c(rep('no_upper_cap',3),'max100')))
+out<-file.path(ctx$phase3,'06_robustness','07.05d.1',paste(profile,run_name,sep='_'));dir.create(out,recursive=TRUE,showWarnings=FALSE)
+stopifnot(!file.exists(file.path(out,'COMPLETE.txt')))
+chunk<-10000L;limit<-if(profile=='smoke')50000 else Inf
+sig<-list(profile=profile,chunk=chunk,limit=limit,source=ctx$source,db=as.data.frame(fingerprint(paths)),metadata=tools::md5sum(file.path(metadata_dir,'metadata_analysis.csv')),site=as.character(ctx$site),a_manifest=tools::md5sum(file.path(adir,'manifest.rds')),code=tools::md5sum(file.path(root,'scripts',c('07.05d.1-inferential_parameter_sensitivity.Rmd','phase3_inferential_helpers.R','phase3_robustness_helpers.R','phase3_validate_inputs.R','phase3_hierarchical_helpers.R','phase3_pah_helpers.R'))),versions=sapply(c('DSS','bsseq','data.table','methylKit'),function(x)as.character(packageVersion(x))),R=R.version.string)
+manifest<-file.path(out,'manifest.rds');if(file.exists(manifest))stopifnot(identical(readRDS(manifest),sig))else new_rds05(sig,manifest)
+```
+
+## Verify exact model and batch equivalence before any new fits
+
+```{r verify}
+cp<-readRDS(file.path(ctx$phase3,'panel_checkpoint.rds'));stopifnot(fingerprints_match(as.data.table(cp$signature$input),as.data.table(fingerprint(paths))))
+stopifnot(identical(names(cp$metadata),names(metadata)),all(vapply(names(metadata),function(nm)identical(cp$metadata[[nm]],metadata[[nm]]),logical(1))))
+q<-cp$scans[[2]]$panels[[2]];set.seed(70541);q<-q[sample.int(nrow(q),1000L)];x<-get_matrices(q);j<-base[q,on=keys05,which=TRUE];stopifnot(!anyNA(j))
+a<-fit_dss_d(x$m,x$d,ctx$site);b<-rbindlist(lapply(split(seq_len(nrow(q)),ceiling(seq_len(nrow(q))/137)),function(i)fit_dss_d(x$m[i,,drop=FALSE],x$d[i,,drop=FALSE],ctx$site)))
+checks<-data.table(check=c('primary_raw_p','batch_raw_p','batch_status'),pass=c(all(is.finite(a$p))&&max(abs(a$p-base$site_omnibus_p[j]))<=1e-9,all(is.finite(b$p))&&max(abs(a$p-b$p))<=1e-9,identical(a$status,b$status)))
+print(checks);fwrite(checks,file.path(out,'verification.csv'));stopifnot(all(checks$pass));rm(cp,q,x,a,b);gc()
+```
+
+## Stream database scenarios; fit C5_R2 once, reuse subset for R3/R4
+
+The C5 database is the same for all three representation thresholds. Fit the R2 family once and check every matched primary raw p-value; its R3/R4 subsets inherit those exact fits. Other coverage scenarios are independently fitted, including the cap (no assumed equality of observations). Checkpoints contain input digest and all branch outputs for that batch.
+
+```{r scan}
+for(s in 1:4){
+ dir_s<-file.path(out,paste0('scenario_',s));dir.create(dir_s,showWarnings=FALSE);seen<-character()
+ scan05(s,limit=limit,chunk=chunk,FUN=function(q,d,m,ns,b){
+  f<-file.path(dir_s,sprintf('batch_%07d.rds',b));seen<<-c(seen,f)
+  hash<-digest::digest(list(q=as.data.frame(q),d=d,m=m,ns=ns),algo='sha256')
+  if(file.exists(f)){stopifnot(identical(readRDS(f)$hash,hash));return(invisible(NULL))}
+  mn<-apply(ns,1,min);j<-which(mn>=if(s==2)2L else 3L)
+  z<-q[j];if(length(j)){
+   dd<-d[j,,drop=FALSE];mm<-m[j,,drop=FALSE];p<-fit_dss_d(mm,dd,ctx$site,scenarios$minimum_coverage[s]);z<-cbind(z,p)
+   z[,`:=`(min_n=mn[j],mask=mask_d(dd))]
+   if(s==2){k<-base[z,on=keys05,which=TRUE];matched<-!is.na(k);stopifnot(all(matched==(z$min_n>=3L)),all(is.finite(z$p[matched])),all(abs(z$p[matched]-base$site_omnibus_p[k[matched]])<=1e-9),all(abs(log10(pmax(z$p[matched],1e-300))-log10(pmax(base$site_omnibus_p[k[matched]],1e-300)))<=1e-7))}
+  }else z[,`:=`(p=numeric(),status=character(),min_n=integer(),mask=integer())]
+  new_rds05(list(hash=hash,results=z),f)
+  if(b%%25L==0L)message('Scenario ',s,', batch ',b)
+ });stopifnot(setequal(seen,list.files(dir_s,pattern='^batch_.*\\.rds$',full.names=TRUE)))
+}
+```
+
+## Global family adjustment and exact coordinate comparison
+
+```{r summaries}
+summary_list<-list();match_list<-list();cand_list<-list();masks<-list()
+cand<-readRDS(file.path(adir,'candidate_universe.rds'));check_keys05(cand)
+for(s in 1:4){
+ files<-list.files(file.path(out,paste0('scenario_',s)),pattern='^batch_.*\\.rds$',full.names=TRUE)
+ full<-rbindlist(lapply(files,function(f)readRDS(f)$results));check_keys05(full)
+ for(i in which(plan$s==s)){
+  br<-plan$branch[i];z<-full[min_n>=plan$r[i]];check_keys05(z);stopifnot(nrow(z)>0)
+  if(profile=='production'){
+   stopifnot(nrow(z)==plan$expected[i]);ref<-readRDS(file.path(adir,paste0(br,'.rds')));check_keys05(ref);stopifnot(nrow(ref)==nrow(z),!anyNA(ref[z,on=keys05,which=TRUE]));rm(ref)
+  }
+  z[,q:=p.adjust(p,'BH',n=.N)];j<-base[z,on=keys05,which=TRUE];matched<-!is.na(j)
+  z[,`:=`(primary_p=base$site_omnibus_p[j],primary_q=base$site_omnibus_q[j])]
+  if(profile=='production'&&br=='C5_R3')stopifnot(max(abs(z$q-z$primary_q))<=1e-9,sum(z$q<=.01)==0L,sum(z$q<=.05)==1L)
+  if(profile=='production'&&br=='C5_R4')stopifnot(sum(z$q<=.05)==0L)
+  summary_list[[br]]<-data.table(branch=br,eligible=nrow(z),valid=sum(is.finite(z$p)),failed=sum(!is.finite(z$p)),invariant=sum(z$status=='invariant_boundary'),FDR01=sum(z$q<=.01,na.rm=TRUE),FDR05=sum(z$q<=.05,na.rm=TRUE),min_p=min(z$p,na.rm=TRUE),matched=sum(matched),primary_only=if(profile=='production')nrow(base)-sum(matched)else NA_integer_,branch_only=if(profile=='production')sum(!matched)else NA_integer_)
+  ok<-matched&is.finite(z$p);x<-z$p[ok];y<-z$primary_p[ok];qq<-z$q[ok];pq<-z$primary_q[ok]
+  match_list[[br]]<-data.table(branch=br,valid_matched=sum(ok),max_abs_p_change=if(length(x))max(abs(x-y))else NA_real_,median_abs_p_change=if(length(x))median(abs(x-y))else NA_real_,median_abs_log10_p_change=if(length(x))median(abs(log10(pmax(x,1e-300))-log10(pmax(y,1e-300))))else NA_real_,spearman=if(length(x)>1&&sd(x)>0&&sd(y)>0)cor(x,y,method='spearman')else NA_real_,same_p_within_1e9=sum(abs(x-y)<=1e-9),new_FDR05=sum(qq<=.05&pq>.05),lost_FDR05=sum(qq>.05&pq<=.05),both_FDR05=sum(qq<=.05&pq<=.05),same_p_changed_q05=sum(abs(x-y)<=1e-9 & ((qq<=.05)!=(pq<=.05))))
+  v<-merge(cand[,c(keys05,'candidate_id'),with=FALSE],z,by=keys05,all.x=TRUE);v[,`:=`(branch=br,eligibility=ifelse(!is.na(status),'eligible',if(profile=='production')'ineligible'else'not_observed_in_smoke'))];cand_list[[br]]<-v
+  masks[[br]]<-z[,.(n=.N,noninvariant=sum(status!='invariant_boundary')),by=mask][,branch:=br]
+  saveRDS(z,file.path(out,paste0(br,'_inference.rds')));fwrite(z[q<=.05],file.path(out,paste0(br,'_discoveries05.csv')));rm(z,v);gc()
+ };rm(full);gc()
+}
+fwrite(rbindlist(summary_list),file.path(out,'inferential_branch_summary.csv'));fwrite(rbindlist(match_list),file.path(out,'matched_inference_summary.csv'));fwrite(rbindlist(cand_list),file.path(out,'candidate_inference_sensitivity.csv.gz'));fwrite(rbindlist(masks),file.path(out,'observation_mask_counts.csv'))
+stopifnot(identical(sig$db,as.data.frame(fingerprint(paths))),identical(sig$source,tools::md5sum(file.path(ctx$pah,'all_PAH_results.csv.gz'))))
+writeLines(capture.output(sessionInfo()),file.path(out,'session.txt'));writeLines(c('Completed',profile,'Exploratory site omnibus sensitivity; no PAH significance calls.'),file.path(out,'COMPLETE.txt'))
+```
